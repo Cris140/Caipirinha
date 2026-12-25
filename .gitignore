@@ -1,0 +1,19 @@
+# Pasta de execução e saídas de build
+/Caipi/
+/src/target*/
+/src-amd/
+/Launcher.exe
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Arquivos locais do launcher
+launcher-config.json
+discord-id.txt
+undervolt-logon.ps1
+*.log
+logs/
+
+# Mídia local (o launcher funciona sem ela)
+*.mp3

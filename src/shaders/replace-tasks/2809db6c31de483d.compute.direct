@@ -1,0 +1,2 @@
+# 2809db6c31de483d: root SRV, root parameter (table), entry, bytes read (shader_replace::direct)
+128 1 4 504 # tiles across (144) and down (148), pages of 32768 rays in a tile (500)

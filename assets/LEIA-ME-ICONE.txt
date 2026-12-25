@@ -1,0 +1,6 @@
+Coloque o icone do seu jogo nesta pasta com o nome:
+  icon.ico
+
+O Launcher e a janela do jogo vao carregar automaticamente este icone.
+Voce tambem pode escolher qualquer arquivo .ico diretamente pela interface do Launcher
+ou editar a linha $CUSTOM_ICON_FILE no topo do arquivo launcher.ps1.

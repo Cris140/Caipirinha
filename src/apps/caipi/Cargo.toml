@@ -1,0 +1,52 @@
+[package]
+name = "caipi"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+caipi-core.workspace = true
+caipi-pe.workspace = true
+caipi-loader.workspace = true
+caipi-hle.workspace = true
+caipi-shader = { workspace = true, features = ["host"] }
+caipi-game.workspace = true
+caipi-native = { path = "../../crates/caipi-native" }
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+caipi-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+caipi-tracy.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[features]
+pgo-gen = ["caipi-hle/pgo-gen"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "caipi-core/diagnostics",
+    "caipi-gpu/diagnostics",
+    "caipi-hle/diagnostics",
+    "caipi-loader/diagnostics",
+    "caipi-shader/diagnostics",
+]
+# A Tracy profiler client (`caipi-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["caipi-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`caipi-gpu` `aftermath.rs`, `CAIPI_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["caipi-hle/aftermath"]
+
+[lints]
+workspace = true

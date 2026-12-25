@@ -1,0 +1,4 @@
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/caipi-shader/src/**/*.rs text eol=lf
+crates/caipi-gpu/src/shader_cache.rs text eol=lf

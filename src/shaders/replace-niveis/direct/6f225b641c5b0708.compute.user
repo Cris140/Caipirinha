@@ -1,0 +1,6 @@
+# 6f225b641c5b0708 (water_transmission.hlsli, TV_TILED_LOCAL_LIGHTS): the user-data dwords it reads
+# (shader_replace::user_checks). This layout only; another one here leaves the translation in place.
+4 table 0
+5 table 1
+6 constants # the side of the depth comparison it writes
+8 group-base # the first group of a dispatch in parts

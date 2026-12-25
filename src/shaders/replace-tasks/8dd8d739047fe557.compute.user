@@ -1,0 +1,8 @@
+# 8dd8d739047fe557: the user-data dwords it reads (shader_replace::user_checks)
+4 table 0
+5 table 1
+6 constants 2 0 # shaders
+7 constants 2 1 # rays in a group
+8 constants 2 2 # whether there is a second kind of rays
+9 constants 2 3 # records
+10 group-base # the first group of a dispatch in parts

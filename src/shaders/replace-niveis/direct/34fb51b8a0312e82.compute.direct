@@ -1,0 +1,8 @@
+# 34fb51b8a0312e82: root SRV, root parameter (table), entry, bytes read (shader_replace::direct)
+128 1 28 528 # cbMain
+129 0 123 2528 # cbTile
+130 1 27 480 # cbPrevVP
+131 0 120 688 # cbTonemap
+132 1 0 96 # camBuf
+133 0 23 16 # expBuf
+134 0 38 16 # prevExpBuf

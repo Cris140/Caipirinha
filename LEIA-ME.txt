@@ -1,0 +1,68 @@
+﻿CAIPIRINHA v2.0
+===============
+
+Roda no PC a versão de console do jogo, agora com renderizador nativo em Direct3D 12.
+
+
+O QUE VOCÊ PRECISA
+------------------
+- O jogo não vem junto. Você precisa da sua cópia, com a pasta completa.
+- Mais nada para baixar: DLSS, o mod INT8 das RTX 20 e 30, FSR e XeSS já estão aqui.
+- Windows 10 ou 11 de 64 bits.
+- Placa NVIDIA RTX (20, 30, 40 ou 50) com 6 GB ou mais, e o driver atualizado (580 ou mais novo).
+  GTX, AMD, Intel e placas de 4 GB abrem no modo traduzido, mais pesado para a CPU. Esta versão
+  foi feita com foco em NVIDIA RTX; nas outras não há garantia.
+- CPU com AVX2 (Ryzen ou Intel de 2015 para frente). Recomendado: 6 núcleos / 12 threads ou mais.
+- 16 GB de RAM. Recomendado: 32 GB.
+- SSD com uns 25 GB livres para o cache (texturas prontas: 16 GB; pipelines: 5 GB). O cache pode
+  crescer mais se houver espaço.
+
+
+COMO USAR
+---------
+1. Extraia o zip inteiro numa pasta com nome curto (ex.: D:\Caipirinha). Não abra de dentro do zip.
+2. Abra o Launcher.exe e siga as etapas:
+     1  Pasta do jogo: ele procura sozinho.
+     2  Versão anterior: traz o seu save, se você já usava outra. Se as texturas dela já estiverem
+        prontas, oferece usar as mesmas (sem copiar nem descompactar de novo).
+     3  Texturas: descompacta tudo de uma vez (evita engasgos).
+     4  Pipelines: prepara os gráficos para o seu driver, com o jogo fechado. Leva uns 15
+        minutos num Ryzen 7 5700X; com menos núcleos, mais. O launcher mostra quanto falta, e
+        dá para parar e continuar depois.
+     5  Build PGO: opcional. Pode pular.
+     6  Pronto: é só jogar.
+3. Deixe no Modo Automático. Ele escolhe threads, VRAM, texturas e resolução pela sua CPU, placa,
+   RAM e monitor.
+
+As etapas 3 e 4 são feitas uma vez. Quando você atualizar o driver da placa, a 4 é refeita.
+
+
+NO JOGO
+-------
+- F10 abre o menu com as opções (DLSS, Ray Reconstruction, resolução, geração de quadros...).
+- Nas RTX 20 e 30, um mod incluído acelera o DLSS e o Ray Reconstruction (INT8). Nas RTX 40 e 50
+  fica tudo original. O launcher liga e desliga sozinho.
+- Pouca VRAM (6 ou 8 GB): o Modo Automático já baixa texturas e resolução. Se ainda engasgar, baixe
+  a resolução ou o modo do DLSS no F10.
+- Mods em .dll ou .asi: Caipi\mods (leia o LEIA-ME de lá).
+
+
+SE DER PROBLEMA
+---------------
+- Imagem errada ou fechando sozinho: em Modo Avançado > Desempenho > Renderizador, troque para
+  "Traduzido" e veja se continua.
+- O log da última partida fica em Caipi\logs\play.log. Mande ele junto quando pedir ajuda.
+- Ajustes manuais: caipi-env.txt (uma chave por linha; # na frente desliga).
+- O antivírus pode reclamar por o programa carregar o jogo na memória. O código-fonte está em src\.
+
+
+APOIE
+-----
+Foram muitas noites em claro para chegar aqui. Se ajudou você: https://streamvip.com/cris140
+
+
+LICENÇA
+-------
+Software livre sob a GPL-3.0 (arquivo LICENSE). Contém e modifica código GPL-3.0 e MIT de outros
+autores (LICENCAS-DE-TERCEIROS.txt); o código-fonte vai junto, em src\. As bibliotecas de DLSS, FSR, XeSS e
+Direct3D pertencem aos seus donos. Este projeto não tem ligação com a desenvolvedora do jogo.

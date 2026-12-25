@@ -1,0 +1,9 @@
+# f0c91b4d2578f5bf: root SRV, root parameter (table), entry, bytes read (shader_replace::direct)
+128 0 177 2528 # cbTile
+129 0 178 64 # cb5696
+130 0 172 752 # cb5504
+131 0 174 96 # cb5568
+132 1 8 208 # cbCam
+133 1 0 96 # camBuf
+134 0 22 512 # matBuf
+135 0 24 1632 # envBuf
