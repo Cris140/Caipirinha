@@ -13,9 +13,15 @@
 //! the pack has is not used: then the pair is as if it were not in the file.
 //!
 //! `CAIPI_PC_SLIM=0`: nobody looks for the file.
+//!
+//! `slim16.pack`, of the same form, has pairs that also send two values of sixteen bits in the place of one: a
+//! mesh program hands on both as one whole number, and the pixel program takes that of all three corners and mixes them itself, by its place in
+//! the triangle. What the game itself makes in sixteen bits comes out as it was. Its pairs go before those of the other file.
+//! `CAIPI_PC_SLIM16=0`: nobody looks for it; `1,0`: the two ways take turns ([`ByTurns`]).
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use super::by_turns::ByTurns;
 use super::desc::Stage;
 use super::pack::{Code, Map};
 
@@ -35,6 +41,14 @@ pub(super) struct Slim {
 pub(super) fn beside(programs: &Path) -> Option<PathBuf> {
     let wanted = !std::env::var("CAIPI_PC_SLIM").is_ok_and(|v| v.trim() == "0");
     Some(programs.with_file_name("slim.pack")).filter(|file| wanted && file.is_file())
+}
+
+/// Whether pairs with values of sixteen bits side by side are drawn with now.
+pub(super) static NARROW: LazyLock<ByTurns> = LazyLock::new(|| ByTurns::of("CAIPI_PC_SLIM16"));
+
+/// The file of those, if there is one and it is wanted.
+pub(super) fn narrow_beside(programs: &Path) -> Option<PathBuf> {
+    Some(programs.with_file_name("slim16.pack")).filter(|file| (NARROW.on() || NARROW.takes_turns()) && file.is_file())
 }
 
 /// What tells a container from every other: the sum in it of all the rest.

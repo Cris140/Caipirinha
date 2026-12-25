@@ -19,6 +19,9 @@
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList7, ID3D12Resource};
 
 mod ahead;
+pub(crate) mod asked;
+mod behind;
+mod beside;
 pub mod bindings;
 pub(crate) mod buffers;
 pub(crate) mod by_turns;
@@ -152,6 +155,11 @@ pub(crate) fn draw_with(device: &ID3D12Device, graphics: &ID3D12CommandQueue) ->
 /// How many bytes of memory the card has (0: there is no card yet).
 pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
+}
+
+/// How many bytes of it Windows gives us just now; 0 if it does not say.
+pub(crate) fn card_room() -> u64 {
+    card::memory_used().map_or(0, |[_, room]| room)
 }
 
 /// Streamed memory goes back to its pool, and others get it: nothing of it may be seen any more.

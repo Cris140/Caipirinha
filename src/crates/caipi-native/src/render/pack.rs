@@ -148,6 +148,8 @@ pub struct Pack {
     others: Option<PathBuf>,
     /// See [`Self::with_slim`].
     slim: Option<Slim>,
+    /// See [`Self::with_narrow`].
+    narrow: Option<Slim>,
 }
 
 impl Pack {
@@ -168,7 +170,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, slim: None })
+        Ok(Self { map: Arc::new(map), programs, others: None, slim: None, narrow: None })
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
@@ -185,6 +187,20 @@ impl Pack {
             tracing::info!("PC renderer: {} pairs of a mesh and a pixel program hand on only what is taken (CAIPI_PC_SLIM)", slim.pairs());
         }
         Self { slim, ..self }
+    }
+
+    /// With the pairs of another such file, that have values of sixteen bits side by side: they go before those of [`Self::with_slim`].
+    pub(crate) fn with_narrow(self, file: Option<PathBuf>) -> Self {
+        let Some(file) = file else { return self };
+        let narrow = Slim::open(&file).inspect_err(|why| tracing::warn!(why, "PC renderer: no mesh programs with values of sixteen bits")).ok();
+        if let Some(narrow) = &narrow {
+            tracing::info!("PC renderer: {} pairs of a mesh and a pixel program have values of sixteen bits side by side (CAIPI_PC_SLIM16)", narrow.pairs());
+        }
+        Self { narrow, ..self }
+    }
+
+    pub(super) fn narrow(&self) -> Option<&Slim> {
+        self.narrow.as_ref()
     }
 
     pub(super) fn slim(&self) -> Option<&Slim> {

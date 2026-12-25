@@ -17,7 +17,7 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.0"
+$LAUNCHER_VERSION   = "v2.1"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"
 # ==============================================================================
@@ -391,6 +391,16 @@ function Test-UseNative($cfg, $gpu) {
     return ((Get-NativeObstacle $cfg $gpu) -eq '')
 }
 
+# Detalhe das texturas conforme a VRAM. No nativo, uma placa de 8 GB fica com ele completo: la quem
+# segura a memoria e o alvo de cenario do proprio jogo, que tira detalhe so do que esta longe ou importa
+# menos; 1 nivel abaixo tirava de tudo, ate da rua embaixo do carro.
+function Get-TextureDetailForVram($gpu, [bool]$Native) {
+    if ($gpu.VramGB -le 0 -or $gpu.VramGB -gt 8.5) { return 'full' }
+    if ($gpu.VramGB -le 6.5) { return '2 levels down' }
+    if ($Native) { return 'full' }
+    return '1 level down'
+}
+
 # Threads do modo nativo conforme a CPU. Com 16 threads e o que ganhou nas medidas (Ryzen 7 5700X);
 # para CPUs menores e a mesma conta, deixando threads livres para o jogo.
 #   Record: threads de gravacao do jogo; Relay: threads que entregam os comandos ao driver;
@@ -605,11 +615,11 @@ function Get-AutoHardwareProfile($gpu, $cpu, $ram, $osEnv = $null, $diskInfo = $
         }
         if (-not $gpu.IsAmd) { $envSet['CAIPI_PIECES_GPU_UPLOAD'] = '1' }
         if ($gpu.HasHwRt) { $envSet['CAIPI_RT_UPDATE_EVERY'] = '2' }
-        $iniRequired['texture_detail'] = '1 level down'
+        $iniRequired['texture_detail'] = Get-TextureDetailForVram $gpu $Native
         $iniDefaults['upscaler_mode']  = 'balanced'
         $rtVramLabel = if ($gpu.HasHwRt) { 'sem RT na VRAM' } else { 'sem RT' }
-        $texLabel = 'texturas 1 nível abaixo'
-        $notes.Add("GPU $vram GB: $rtVramLabel, texturas 1 nível abaixo, $($upscalerDefault.ToUpper()) Equilibrado")
+        $texLabel = if ($Native) { 'texturas no máximo' } else { 'texturas 1 nível abaixo' }
+        $notes.Add("GPU $vram GB: $rtVramLabel, $texLabel, $($upscalerDefault.ToUpper()) Equilibrado")
     } elseif ($vram -gt 0 -and $vram -lt 11.5) {
         foreach ($k in @('CAIPI_RT_WHOLE', 'CAIPI_PIECES_ON_GRAPHICS', 'CAIPI_PIECES_WHOLE', 'CAIPI_KEPT_MIPS_MB')) {
             $envRemove.Add($k)
@@ -990,6 +1000,7 @@ function Load-Config {
         FrameGen            = 'GameDefault'
         FrameRate           = '60'
         FrameRateApplied    = ''
+        TextureDetailApplied = ''
         ResidentPipelines   = $true
         PipelineWaitBudget  = $true
         SkipReflexSleep     = $true
@@ -1573,7 +1584,8 @@ function Set-IniValue([System.Collections.Generic.List[string]]$Lines, [string]$
 # Aplica antes de cada inicio do jogo:
 #  - Modo Batata / Modo Automatico: grava as opcoes do modo no settings.ini (guardando os valores
 #    antigos) e devolve os valores antigos quando o usuario sai do modo;
-#  - GPU com 6 GB ou menos: "Detalhe da textura" padrao fica 2 niveis abaixo; 8 GB: 1 nivel abaixo.
+#  - GPU com 6 GB ou menos: "Detalhe da textura" padrao fica 2 niveis abaixo; 8 GB: 1 nivel abaixo no
+#    renderizador traduzido, completo no nativo.
 function Sync-GameSettings($cfg, $gpu, $autoProfile = $null) {
     $ini = Get-SettingsIniPath $cfg
     $lines = New-Object 'System.Collections.Generic.List[string]'
@@ -1673,11 +1685,19 @@ function Sync-GameSettings($cfg, $gpu, $autoProfile = $null) {
         }
     }
 
-    if ($gpu.LowVram -and $cfg.ConsoleModel -notin @('potato', 'auto')) {
-        $tex = Get-IniValue $lines 'texture_detail'
-        if ($null -eq $tex -or $tex -eq '' -or $tex -eq 'default') {
-            $targetTex = if ($gpu.VeryLowVram) { '2 levels down' } else { '1 level down' }
+    # Detalhe das texturas: troca so o que ainda esta no padrao ou o que o proprio launcher gravou antes (a
+    # regra muda com o renderizador). O que o usuario escolher no F10 fica.
+    if ($gpu.LowVram -and $cfg.ConsoleModel -ne 'potato') {
+        $tex = [string](Get-IniValue $lines 'texture_detail')
+        $targetTex = Get-TextureDetailForVram $gpu (Test-UseNative $cfg $gpu)
+        # (Ate a v2.0 o launcher nao anotava: numa placa de 8 GB, '1 level down' era dele.)
+        $mine = if ($cfg.TextureDetailApplied) { [string]$cfg.TextureDetailApplied } else { '1 level down' }
+        if ($tex -eq '' -or $tex -eq 'default' -or ($tex -eq $mine -and $mine -ne $targetTex)) {
             Set-IniValue $lines 'texture_detail' $targetTex
+        }
+        if ([string]$cfg.TextureDetailApplied -ne $targetTex) {
+            $cfg.TextureDetailApplied = $targetTex
+            $cfgChanged = $true
         }
     }
 
@@ -4826,7 +4846,8 @@ function Update-WizFinalSummary {
         if ($gpu.VeryLowVram) {
             $extra += "`n- GPU com $($gpu.VramGB) GB: sem RT na VRAM e texturas (F10) padrão 2 níveis abaixo"
         } elseif ($gpu.LowVram) {
-            $extra += "`n- GPU com $($gpu.VramGB) GB: sem RT na VRAM e texturas (F10) padrão 1 nível abaixo"
+            $texWord = if (Test-UseNative $cfg $gpu) { 'completas' } else { 'padrão 1 nível abaixo' }
+            $extra += "`n- GPU com $($gpu.VramGB) GB: sem RT na VRAM e texturas (F10) $texWord"
         }
     }
     $TxtWizFinalSummary.Text = "- Jogo: $($cfg.GameDir)`n- Cache: $cDir`n- Modo: $consoleLabel | DLSS: $($cfg.DlssPreset) | Controles: $ctrlLabel$extra`n- Atalho direto gerado: Jogar-Direto.cmd"
@@ -6264,7 +6285,7 @@ function Do-PlayNow([switch]$NoPrep) {
 
     if (Test-UseNative $cfg $gpu) {
         if (-not $NoPrep -and -not (Test-NativeReady $cfg $gpu)) {
-            $msg = "As pipelines do renderizador nativo ainda não foram preparadas para o seu driver (é feito uma vez, e de novo quando o driver muda).`n`nPreparar agora: deve levar uns $(Get-NativePrepGuess), com o jogo fechado; quando terminar, o jogo abre sozinho.`n`nJogar assim mesmo: o próprio jogo prepara antes de começar, com uma janela de progresso. Se você pular, ele compila durante a partida e engasga mais no começo."
+            $msg = "As pipelines do renderizador nativo ainda não foram preparadas para o seu driver (é feito uma vez, e de novo quando o driver muda).`n`nPreparar agora: deve levar uns $(Get-NativePrepGuess), com o jogo fechado; quando terminar, o jogo abre sozinho.`n`nJogar assim mesmo: o próprio jogo prepara antes de começar, com uma janela de progresso. Se você cancelar, ele abre assim que o essencial estiver pronto (alguns minutos) e o que faltar é compilado quando aparecer."
             $ans = Show-ChoiceDialog "Preparar as pipelines antes de jogar?" $msg "Preparar agora" "Jogar assim mesmo"
             if ($ans -eq 'A') {
                 if ($script:IsSimpleMode) { $script:NativeOffered = $true; Show-WizardStep 4 }

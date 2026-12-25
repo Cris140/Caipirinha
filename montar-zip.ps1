@@ -29,7 +29,7 @@ if (-not (Test-Path (Join-Path $Root 'Launcher.exe'))) { throw 'Launcher.exe nao
 # --- O que vai (e so isto) -----------------------------------------------------
 $Bin = @(
     'caipi.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'dlssg_sm86.ini', 'dlss-filtro.txt', 'pontilhado-teste.txt',
-    'native\render.pack', 'native\slim.pack', 'native\render.pipelines',
+    'native\render.pack', 'native\slim.pack', 'native\render.pipelines', 'native\render.drawn',
     'D3D12\D3D12Core.dll', 'dlss', 'dlss-nr-compat', 'dlssg_sm86', 'fsr', 'streamline', 'xess',
     'output-pack', 'shader-variants', 'shader-replace-lote36', 'shader-replace-tasks'
 )

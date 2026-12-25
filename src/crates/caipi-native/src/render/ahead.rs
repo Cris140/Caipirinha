@@ -19,6 +19,8 @@ use super::fast::Sum;
 use super::pipelines::key;
 
 const FILE: &str = "drawn.bin";
+/// The ending of the one that ships, beside the pack: a [`FILE`] of ours.
+const SHIPPED: &str = "drawn";
 /// In front of the file. Behind it each pipeline: the length of the engine's description (u32), whether it was drawn with the quad mask
 /// (u32), a sum of the description (u64), and the description ([`created`]). Between them, in the same form, lists of what was drawn with in the
 /// minutes before ([`USED`]).
@@ -166,6 +168,45 @@ impl Drawn {
     }
 }
 
+/// What the list that ships beside the pack ([`SHIPPED`]) says was drawn with on the PCs all this was tried on, in the order of [`Drawn::open`]. A PC the game
+/// is new to knows nothing yet: each new place would have its draws wait for hundreds of pipelines. Without the file: nothing.
+pub(crate) fn shipped(programs: &Path) -> Vec<Wanted> {
+    let have = std::fs::read(programs.with_extension(SHIPPED)).unwrap_or_default();
+    let said = Said::of(&have);
+    said.by_use().into_iter().map(|i| said.met[i].0.clone()).collect()
+}
+
+/// What this PC drew with, and behind it what others did.
+pub(crate) fn with_others(own: Vec<Wanted>, others: Vec<Wanted>) -> Vec<Wanted> {
+    let mut known: HashSet<Name> = own.iter().map(|(p, quad)| name_of(p, *quad)).collect();
+    let more: Vec<Wanted> = others.into_iter().filter(|(p, quad)| known.insert(name_of(p, *quad))).collect();
+    own.into_iter().chain(more).collect()
+}
+
+/// Which of the two lists count (`CAIPI_PC_DRAWN`): `own` or `shipped` alone, or `none`; both where nothing is said. With the last two it is as on a PC the
+/// game is new to, and nothing is written down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lists {
+    pub own: bool,
+    pub shipped: bool,
+}
+
+impl Lists {
+    pub(crate) fn asked() -> Lists {
+        Lists::says(std::env::var("CAIPI_PC_DRAWN").ok().as_deref())
+    }
+
+    fn says(text: Option<&str>) -> Lists {
+        let (own, shipped) = match text.map(str::trim) {
+            Some("own") => (true, false),
+            Some("shipped") => (false, true),
+            Some("none") => (false, false),
+            _ => (true, true),
+        };
+        Lists { own, shipped }
+    }
+}
+
 /// The description or list the bytes begin with, if it is whole, and what stands beside its length.
 fn one(rest: &[u8]) -> Option<(&[u8], u32)> {
     let word = |at: usize| Some(u32::from_le_bytes(rest.get(at..at + 4)?.try_into().ok()?));
@@ -211,6 +252,46 @@ mod tests {
     use crate::render::compiled::tests::folder;
     use crate::render::pipelines::{KEPT, Pipelines, STAYS};
     use std::time::{Duration, Instant};
+
+    /// A tool: puts the list together that ships ([`SHIPPED`]). `DRAWN_OF`: files, one behind the other with `;` between, each a [`FILE`], or records of
+    /// the engine's pipelines in the form of [`created`] (with `quad:` in front: drawn with the quad mask). What comes first is made first.
+    #[test]
+    #[ignore = "a tool: DRAWN_OF, DRAWN_TO"]
+    fn a_list_that_ships_is_put_together() {
+        let (of, to) = (std::env::var("DRAWN_OF").unwrap(), std::env::var("DRAWN_TO").unwrap());
+        let (mut all, mut known) = (TAG.to_vec(), HashSet::new());
+        for one in of.split(';') {
+            let (quad, path) = one.strip_prefix("quad:").map_or((false, one), |p| (true, p));
+            let have = std::fs::read(path).unwrap();
+            let (before, mut read, mut bad) = (known.len(), 0, 0);
+            if have.starts_with(TAG) {
+                let said = Said::of(&have);
+                for i in said.by_use() {
+                    let ((of, quad), words) = &said.met[i];
+                    read += 1;
+                    if known.insert(name_of(of, *quad)) {
+                        all.extend(record(words, u32::from(*quad)));
+                    }
+                }
+            } else {
+                let mut rest = have.strip_prefix(created::TAG).expect("a list of one of the two kinds");
+                while let Some((n, more)) = rest.split_first_chunk::<4>() {
+                    let (words, more) = more.split_at(u32::from_le_bytes(*n) as usize);
+                    rest = more;
+                    read += 1;
+                    match created::pipeline(words) {
+                        Ok(of) if known.insert(name_of(&of, quad)) => all.extend(record(words, u32::from(quad))),
+                        Ok(_) => {}
+                        Err(_) => bad += 1,
+                    }
+                }
+            }
+            println!("{path}: {read} pipelines, {} new, {bad} that do not read", known.len() - before);
+        }
+        std::fs::write(&to, &all).unwrap();
+        assert_eq!(Said::of(&all).met.len(), known.len());
+        println!("{to}: {} pipelines, {} bytes", known.len(), all.len());
+    }
 
     /// A compute pipeline's description, as the engine's are written down; and one of a vertex and a pixel program.
     fn compute(hash: u64) -> Vec<u8> {
@@ -376,6 +457,34 @@ mod tests {
         assert!(Drawn::open(&at).expect("a list").1.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), TAG);
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn a_new_pc_begins_with_what_others_drew_with() {
+        let at = folder("shipped");
+        let pack = at.join("render.pack");
+        assert!(shipped(&pack).is_empty(), "there is none");
+        // Ours: 5 was drawn with last.
+        let ours = at.join("ours");
+        let (drawn, _) = Drawn::open(&ours).expect("a list");
+        for (words, quad) in [(compute(1), false), (compute(5), false), (pair(1, 2), true)] {
+            drawn.note(&of(&words), quad, &words);
+        }
+        drawn.lately(&[name_of(&of(&compute(5)), false)]);
+        drop(drawn);
+        std::fs::copy(ours.join(FILE), pack.with_extension(SHIPPED)).unwrap();
+        let others = shipped(&pack);
+        assert_eq!(hashes(&others), [(5, 0, false), (1, 0, false), (1, 2, true)]);
+        // What the PC knows itself comes first, and nothing twice. The other form of a pair is another.
+        let own = vec![(of(&compute(1)), false), (of(&pair(1, 2)), false)];
+        assert_eq!(hashes(&with_others(own, others.clone())), [(1, 0, false), (1, 2, false), (5, 0, false), (1, 2, true)]);
+        assert_eq!(hashes(&with_others(Vec::new(), others)), [(5, 0, false), (1, 0, false), (1, 2, true)]);
+        // Something else under its name says nothing.
+        std::fs::write(pack.with_extension(SHIPPED), b"something else").unwrap();
+        assert!(shipped(&pack).is_empty());
+        let _ = std::fs::remove_dir_all(&at);
+        let says = |text| { let l = Lists::says(text); (l.own, l.shipped) };
+        assert_eq!([None, Some("own"), Some(" shipped"), Some("none"), Some("1")].map(says), [(true, true), (true, false), (false, true), (false, false), (true, true)]);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -87,10 +87,19 @@ impl Inputs {
     }
 
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// be traced fast, not to be built fast, unless `CAIPI_PC_TOP_QUICK` is on (then as the engine asks).
     pub(super) fn wanted(&self) -> u32 {
+        static QUICK: LazyLock<bool> = LazyLock::new(|| {
+            let on = std::env::var("CAIPI_PC_TOP_QUICK").is_ok_and(|v| v.trim() == "1");
+            tracing::info!(on, "PC renderer: structures of instances are built fast, as the engine asks (CAIPI_PC_TOP_QUICK)");
+            on
+        });
+        self.wanted_if(*QUICK)
+    }
+
+    fn wanted_if(&self, quick: bool) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP && flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        if self.kind == TOP && flags & FAST_BUILD != 0 && !quick { flags & !FAST_BUILD | FAST_TRACE } else { flags }
     }
 
     /// The geometries of a structure (none of one of instances).

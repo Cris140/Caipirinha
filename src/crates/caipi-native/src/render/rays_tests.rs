@@ -97,7 +97,7 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     // SAFETY: as above.
     assert_eq!(unsafe { of.geometries() }, [plain, own]);
     let tops = Inputs::new(TOP, FAST_BUILD, 500, 0x1000);
-    assert_eq!(tops.wanted(), FAST_TRACE);
+    assert_eq!([false, true].map(|quick| tops.wanted_if(quick)), [FAST_TRACE, FAST_BUILD]);
     assert!(r.sizes(&tops, &[])[0] >= 64 * 500);
     // Numbers change from frame to frame, what it is made of does not.
     let sum = |g: Geometry, flags| Inputs::new(BOTTOM, flags, 1, 0).sum(&[g]);

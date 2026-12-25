@@ -71,7 +71,8 @@ fn both_see_the_same_sheet() {
     }
     let other = Shared::of(Owned(same)).unwrap();
     assert_eq!((other.far(), other.names()), (Far::default(), Vec::new()));
-    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500 };
+    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500, least: 4 };
+    assert!(!far.enough() && Far { made: 4, ..far }.enough() && !Far::default().enough());
     other.is(far);
     let names = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"D3DSCache\c20a976f3ebf293a\A.dxcache-shm"].map(str::to_owned);
     other.write(&names);
@@ -164,6 +165,7 @@ fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
 /// any more, and the next one goes on there. What Windows has of it is known for as long as it is there.
 #[test]
 fn another_process_compiles_what_is_missing() {
+    const LEAST: usize = 5;
     let Some(gpu) = Gpu::get() else { return };
     let pack = real();
     let engine = pack.with_extension("pipelines");
@@ -173,7 +175,10 @@ fn another_process_compiles_what_is_missing() {
         let (kept, list) = work_in(&folder);
         let pipelines = Pipelines::with(&gpu.device, Arc::new(Pack::open(&pack).unwrap()), 0, Some(open(&kept).unwrap())).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
-        let ended = work(pipelines, &[list], Vec::new(), 4, ByGame::handed());
+        // (Those the game is known to draw with, the last of the list.)
+        let mut drawn: Vec<Wanted> = created::pipelines(&list).unwrap().into_iter().map(|p| (p, false)).collect();
+        drawn.drain(..drawn.len() - LEAST);
+        let ended = work(pipelines, &[list], drawn, 4, ByGame::handed());
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     if !pack.is_file() || !engine.is_file() {
@@ -190,10 +195,10 @@ fn another_process_compiles_what_is_missing() {
         other.stdout(std::process::Stdio::null());
         other
     };
-    // Nobody wants to wait at all.
+    // Nobody wants to wait at all: what the game cannot do without is there all the same, and no more than what was begun.
     assert_eq!(by_another(other(), &mut |_| false).unwrap().0, false);
     let first = open(&kept).unwrap().len() as u32;
-    assert!(first <= half);
+    assert!((LEAST as u32..half).contains(&first), "{first} of {half}");
     // The next one has the rest to do, one with a longer list what is new in it; and then there is nothing left.
     let mut last = Far::default();
     let mut whole = || {

@@ -203,14 +203,22 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: as above.
     unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
-    Some([said.CurrentUsage, if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { as_if(said.Budget) } else { said.Budget }])
+    Some([said.CurrentUsage, if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { room_as_if(said.Budget) } else { said.Budget }])
 }
 
 /// `CAIPI_PC_CARD_MEMORY`: the card is taken for one with no more than so many MiB. For looking at what a small one gets, on one that is not.
 pub(super) fn as_if(bytes: u64) -> u64 {
+    bytes.min(most())
+}
+
+/// The same for what Windows gives us of its memory: about seven eighths of all.
+pub(super) fn room_as_if(room: u64) -> u64 {
+    room.min(most() / 8 * 7)
+}
+
+fn most() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
-    let most = MOST.get_or_init(|| std::env::var("CAIPI_PC_CARD_MEMORY").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v != 0).map_or(u64::MAX, |v| v << 20));
-    bytes.min(*most)
+    *MOST.get_or_init(|| std::env::var("CAIPI_PC_CARD_MEMORY").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v != 0).map_or(u64::MAX, |v| v << 20))
 }
 
 /// A message of the debug layer's without its numbers: one says the same of many objects.

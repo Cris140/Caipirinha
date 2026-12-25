@@ -1,4 +1,4 @@
-﻿CAIPIRINHA v2.0
+﻿CAIPIRINHA v2.1
 ===============
 
 Roda no PC a versão de console do jogo, agora com renderizador nativo em Direct3D 12.
@@ -37,12 +37,21 @@ COMO USAR
 As etapas 3 e 4 são feitas uma vez. Quando você atualizar o driver da placa, a 4 é refeita.
 
 
+JÁ USA A v2.0?
+--------------
+Feche o jogo e o launcher e extraia esta versão por cima da mesma pasta, trocando os arquivos.
+Save, configurações, texturas e pipelines prontas continuam valendo. Só o caipi-env.txt é trocado:
+se você mudou alguma chave nele, guarde uma cópia antes.
+Numa pasta nova também funciona (a etapa 2 traz o save), mas a etapa 4 é feita de novo.
+
+
 NO JOGO
 -------
 - F10 abre o menu com as opções (DLSS, Ray Reconstruction, resolução, geração de quadros...).
 - Nas RTX 20 e 30, um mod incluído acelera o DLSS e o Ray Reconstruction (INT8). Nas RTX 40 e 50
   fica tudo original. O launcher liga e desliga sozinho.
-- Pouca VRAM (6 ou 8 GB): o Modo Automático já baixa texturas e resolução. Se ainda engasgar, baixe
+- Pouca VRAM: o Modo Automático já ajusta a resolução e o que o jogo guarda na placa. Com 6 GB ele
+  também baixa as texturas; com 8 GB elas ficam completas no modo nativo. Se ainda engasgar, baixe
   a resolução ou o modo do DLSS no F10.
 - Mods em .dll ou .asi: Caipi\mods (leia o LEIA-ME de lá).
 

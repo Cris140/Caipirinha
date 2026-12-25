@@ -4,7 +4,7 @@ Runtime em Rust (renderizador nativo em D3D12, tradução de shaders para DXIL, 
 
 ## Dois renderizadores
 
-- **Nativo** (padrão): as funções gráficas do jogo são trocadas por outras escritas para o Direct3D 12 do PC. Usa bem menos CPU por quadro. Precisa de uma NVIDIA RTX e dos arquivos `Caipi/bin/native/render.pack`, `slim.pack` e `render.pipelines`.
+- **Nativo** (padrão): as funções gráficas do jogo são trocadas por outras escritas para o Direct3D 12 do PC. Usa bem menos CPU por quadro. Precisa de uma NVIDIA RTX e dos arquivos `Caipi/bin/native/render.pack`, `slim.pack`, `render.pipelines` e `render.drawn`.
 - **Traduzido**: os comandos do console são traduzidos um a um. É o que o launcher usa em GTX, AMD, Intel, placas de até 4 GB e no Modo Batata (que desliga o Ray Tracing).
 
 O launcher escolhe sozinho (`Test-UseNative` em `launcher.ps1`), e o programa volta para o traduzido se a placa não servir. A chave é `CAIPI_NATIVE_RENDER`.

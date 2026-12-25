@@ -88,7 +88,17 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        before.iter().take(self.ahead_at_most()).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    }
+
+    fn ahead_at_most(&self) -> usize {
+        self.pipelines.most() * 3 / 4
+    }
+
+    /// Has the driver compile what of `before` had no place in [`Self::ahead`], and holds it nowhere but on disk: whoever did not wait for everything to be
+    /// compiled before play ([`super::prepare`]) would stand still at each of them. How many that were.
+    pub(crate) fn keep_the_rest(&self, before: &[Wanted]) -> usize {
+        before.iter().skip(self.ahead_at_most()).filter(|(of, quad)| self.pipelines.keep(of, *quad) == Ok(true)).count()
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -194,7 +204,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; values of sixteen bits side by side {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -211,7 +221,8 @@ impl Programs {
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),
-            self.drawn.as_ref().map_or(0, Drawn::len)
+            self.drawn.as_ref().map_or(0, Drawn::len),
+            super::slim::NARROW.next()
         )
     }
 }

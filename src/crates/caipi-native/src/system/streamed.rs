@@ -530,18 +530,48 @@ mod place {
     pub const MOST: usize = 0x75D_DB98;
     pub const BUDGET: usize = 0x9C3_E060;
     pub const STARVED: usize = 0x98D_26D0;
-    /// The budgets of ten kinds of things.
+    /// The budgets of ten kinds of things, and how much of each there is.
     pub const SHARES: usize = 0x98D_26E0;
+    pub const HELD: usize = 0x9C3_E120;
+}
+
+/// How many kinds of things have budgets.
+const KINDS: usize = 10;
+
+/// Bytes of so many MiB for each kind.
+const fn mib(mut each: [u64; KINDS]) -> [u64; KINDS] {
+    let mut i = 0;
+    while i < KINDS {
+        each[i] <<= 20;
+        i += 1;
+    }
+    each
+}
+
+/// The budgets the engine sets on the smaller of its consoles (0x2479690); on the larger one: 1855, 246, 200, 80, 100, 64, 8, 64, 1, 0.
+pub(super) static SMALLER_CONSOLE: [u64; KINDS] = mib([1029, 96, 100, 80, 100, 16, 8, 16, 1, 0]);
+/// Those which are the same on both: they are what these kinds need.
+pub(super) static SAME_FOR_ALL: [u64; KINDS] = mib([0, 0, 0, 80, 100, 0, 8, 0, 1, 0]);
+
+/// How much the engine should aim to have streamed in.
+#[derive(Clone, Copy)]
+pub(super) struct Aim {
+    pub bytes: u64,
+    /// No kind's budget is lowered below this.
+    pub least: &'static [u64; KINDS],
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
+/// How much there is of each kind, and its budget.
+type OfKinds = [&'static AtomicU64; KINDS];
+static OF_KINDS: OnceLock<(OfKinds, OfKinds)> = OnceLock::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
 
 /// What the pool has to know from others.
 pub struct Asked {
     /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`lowered`].)
-    pub target: Option<u64>,
+    pub(super) aim: Option<Aim>,
     /// Whether something is being read into these bytes.
     pub awaited: fn(usize, usize) -> bool,
 }
@@ -550,9 +580,10 @@ fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// A budget of the engine's for one kind of thing, when it is to aim for `target` instead of the `pool` it has.
-fn lowered(share: u64, target: u64, pool: u64) -> u64 {
-    ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
+/// A budget of the engine's for one kind of thing, when it is to aim for `target` instead of the `pool` it has; not below `least`.
+fn lowered(share: u64, target: u64, pool: u64, least: u64) -> u64 {
+    let part = ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1);
+    part.max(least).min(share)
 }
 
 /// Sets the pool up, after the engine has set its budgets.
@@ -581,13 +612,17 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let budget = figures.budget.load(Relaxed);
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
-        if let Some(target) = asked.and_then(|asked| asked.target).filter(|&target| target < budget) {
-            for i in 0..10 {
-                let share = figure(place::SHARES + 8 * i);
-                share.store(lowered(share.load(Relaxed), target, budget), Relaxed);
+        let shares: [&'static AtomicU64; KINDS] = std::array::from_fn(|i| figure(place::SHARES + 8 * i));
+        let said = || shares.map(|s| (s.load(Relaxed) >> 20).to_string()).join(", ");
+        if let Some(aim) = asked.and_then(|asked| asked.aim).filter(|aim| aim.bytes < budget) {
+            let before = said();
+            for (share, &least) in shares.iter().zip(aim.least) {
+                share.store(lowered(share.load(Relaxed), aim.bytes, budget, least), Relaxed);
             }
-            tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
+            let (target, budget, now) = (aim.bytes >> 20, budget >> 20, said());
+            tracing::info!("streamed memory: the engine aims for {target} MiB, in a pool of {budget} MiB; of its kinds {now} MiB, instead of {before}");
         }
+        let _ = OF_KINDS.set((std::array::from_fn(|i| figure(place::HELD + 8 * i)), shares));
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
     }
@@ -639,9 +674,12 @@ pub(super) fn line() -> String {
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };
     let counts = std::mem::take(&mut pool.counts);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
+    let kinds = OF_KINDS.get().map_or(String::new(), |(held, shares)| {
+        held.iter().zip(shares).filter(|(_, share)| mb(share) > 0).map(|(held, share)| format!("{} of {}", mb(held), mb(share))).collect::<Vec<_>>().join(", ")
+    });
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
-         of room, {} blocks came back before their data had arrived",
+         of room, {} blocks came back before their data had arrived; of its kinds {kinds} MiB",
         mb(pool.figures.used),
         mb(pool.figures.budget),
         mb(pool.figures.most),

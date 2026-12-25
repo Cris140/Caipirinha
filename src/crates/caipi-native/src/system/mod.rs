@@ -13,6 +13,7 @@ use windows::core::HSTRING;
 use crate::outside::outside;
 
 pub(crate) use memory::{Allocate, Free, allocator, imports};
+use streamed::Aim;
 
 /// What the program asks another library for and gets from us: the library, the name, the address.
 pub(crate) type Ours = (&'static str, &'static str, usize);
@@ -42,14 +43,41 @@ pub(crate) unsafe fn memory(base: usize) -> Result<(), String> {
 /// # Safety
 /// As [`memory`].
 pub(crate) unsafe fn streamed(base: usize) -> Result<(), String> {
-    let target = outside().stream_budget.or_else(|| small_card(crate::render::card_memory()));
+    // (What the player chose says nothing of what the engine cannot do without.)
+    let chosen = outside().stream_budget.map(|bytes| Aim { bytes, least: &streamed::SAME_FOR_ALL });
+    let aim = chosen.or_else(|| small_card(crate::render::card_memory(), crate::render::card_room()));
     // SAFETY: the caller's.
-    unsafe { streamed::install(base, streamed::Asked { target, awaited: outside().awaited }) }
+    unsafe { streamed::install(base, streamed::Asked { aim, awaited: outside().awaited }) }
 }
 
-/// How much of the world the game should aim for with a card of so many bytes: for one with less than 10 GiB, a third of them.
-fn small_card(bytes: u64) -> Option<u64> {
-    (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+/// How much of the world the game should aim for with a card of so many bytes, of which Windows gives us `room` (0: nobody knows). One with 10 GiB
+/// and more takes it as it is. Of a smaller one, all but 4 GiB: so much goes to pictures, structures of the rays and all else; and no kind gets less
+/// than the smaller console has of it, which the game was made to look right with. (It was a third of the card, and the same part of every kind: of
+/// some kinds 34 MiB, where the game never has less than 80. What lies in the streets went to its coarsest levels then.) With less than 7 GiB there
+/// is no room for that: a third of it, but nothing off the kinds that are the same for every console.
+fn small_card(bytes: u64, room: u64) -> Option<Aim> {
+    const REST: u64 = 4 << 30;
+    if bytes == 0 || bytes >= 10 << 30 {
+        return None;
+    }
+    let third = bytes / 3;
+    if bytes < 7 << 30 {
+        return Some(Aim { bytes: third, least: &streamed::SAME_FOR_ALL });
+    }
+    let room = if room == 0 { bytes } else { room.min(bytes) };
+    Some(Aim { bytes: room.saturating_sub(REST).max(third), least: &streamed::SMALLER_CONSOLE })
+}
+
+#[cfg(test)]
+#[test]
+fn small_cards_aim_for_what_they_have_room_for() {
+    let mb = |n: u64| n << 20;
+    let aim = |bytes, room| small_card(mb(bytes), mb(room)).map(|a| (a.bytes >> 20, a.least[3] >> 20, a.least[0] >> 20));
+    assert_eq!((aim(0, 0), aim(24_348, 23_554), aim(10_240, 9_400)), (None, None, None));
+    // A card of 8 GB, with the room Windows gives, with little of it, and with nobody to ask.
+    assert_eq!((aim(7_895, 7_127), aim(7_895, 5_000), aim(7_895, 0)), (Some((3_031, 80, 1_029)), Some((2_631, 80, 1_029)), Some((3_799, 80, 1_029))));
+    // One of 6 GB.
+    assert_eq!(aim(5_955, 5_200), Some((1_985, 80, 0)));
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.

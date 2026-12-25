@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
-use windows::core::{Interface, PCSTR};
+use windows::core::{HSTRING, Interface, PCSTR};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
@@ -42,7 +42,8 @@ use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
-use super::{joined, rectangles, rootsig, sampler_places, slow, values};
+use super::slim::Slim;
+use super::{joined, rectangles, rootsig, sampler_places, slim, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -104,6 +105,8 @@ pub struct Made {
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
 struct State {
     state: ID3D12PipelineState,
+    /// The same without values of sixteen bits side by side, where the two take turns ([`super::slim`]).
+    wide: Option<ID3D12PipelineState>,
     used: OnceLock<()>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
@@ -146,6 +149,22 @@ pub(crate) fn kept_here() -> usize {
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
+impl State {
+    /// The one to draw with now.
+    fn now(&self) -> &ID3D12PipelineState {
+        self.wide.as_ref().filter(|_| !slim::NARROW.on()).unwrap_or(&self.state)
+    }
+
+    /// Both, for the first time in a list.
+    ///
+    /// # Safety
+    /// A live list.
+    unsafe fn first(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the caller's.
+        self.wide.iter().chain([&self.state, self.now()]).for_each(|s| unsafe { list.SetPipelineState(s) });
+    }
+}
+
 impl Made {
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
@@ -163,17 +182,18 @@ impl Made {
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        let Some(there) = self.there() else { return false };
+        let State { used, sets, .. } = there;
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
-        let set = || unsafe { list.SetPipelineState(state) };
+        let set = |first| unsafe { if first { there.first(list) } else { list.SetPipelineState(there.now()) } };
         let mut first = false;
         used.get_or_init(|| {
             first = true;
-            set();
+            set(true);
         });
         if !first {
-            set();
+            set(false);
         }
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
@@ -192,14 +212,15 @@ impl Made {
         // SAFETY: a live list. The state stays until the card is through with every list that may have it, and this one was begun.
         unsafe {
             list.with::<u8>(&[], move |l, _| {
-                let State { state, used, sets, .. } = &*(there as *const State);
+                let there = &*(there as *const State);
+                let State { used, sets, .. } = there;
                 let mut first = false;
                 used.get_or_init(|| {
                     first = true;
-                    l.SetPipelineState(state);
+                    there.first(l);
                 });
                 if !first {
-                    l.SetPipelineState(state);
+                    l.SetPipelineState(there.now());
                 }
                 if slow::begins().is_some() {
                     sets.fetch_add(1, Ordering::Relaxed);
@@ -231,10 +252,15 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_with(result, None);
+    }
+
+    /// `wide`: [`State::wide`].
+    fn finish_with(&self, result: Result<ID3D12PipelineState, String>, wide: Option<ID3D12PipelineState>) {
         let mut done = lock(&self.done);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let state = State { state, wide, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
@@ -488,7 +514,7 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
+        let (first, pixel) = recipe.programs.code(&s.pack, slim::NARROW.on()).map_err(|why| format!("{}: {why}", recipe.programs))?;
         Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
     }
 
@@ -504,7 +530,7 @@ impl Pipelines {
     pub(super) fn trial(&self, of: &Pipeline, quad: bool, from: Option<&HashMap<Name, Vec<u8>>>, library: Option<&ID3D12PipelineLibrary1>) -> Result<Trial, String> {
         let s = &*self.shared;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack)?;
+        let (first, pixel) = recipe.programs.code(&s.pack, slim::NARROW.on())?;
         let name = recipe.name_with(&first, pixel.as_deref());
         let given = match from {
             Some(from) => from.get(&name).cloned(),
@@ -755,7 +781,8 @@ impl Shared {
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
+        let turns = slim::NARROW.takes_turns();
+        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), turns || slim::NARROW.on());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -777,7 +804,9 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result);
+        // (Where the two ways to hand on values take turns, both are there from the beginning.)
+        let wide = if there && turns && recipe.programs.narrow(&self.pack) { recipe.make(&self.device, &self.pack, self.compiled.as_ref(), false).ok() } else { None };
+        made.finish_with(result, wide.map(|(state, _)| state));
         if there {
             lock(&self.there).push(made.clone());
         }
@@ -883,10 +912,20 @@ impl Programs {
         Ok(Self { first: shader(stage, hash)?, pixel })
     }
 
-    /// The pair without the values nobody takes, if there is one of these two programs ([`super::slim`]).
-    fn slim(&self, pack: &Pack) -> Option<(Code, Option<Taken>)> {
+    /// Whether there is a pair of these two with values of sixteen bits side by side.
+    fn narrow(&self, pack: &Pack) -> bool {
+        self.slim_of(pack.narrow()).is_some()
+    }
+
+    /// The pair without the values nobody takes, if there is one of these two programs ([`super::slim`]). `narrow`: rather the one that also has
+    /// values of sixteen bits side by side.
+    fn slim(&self, pack: &Pack, narrow: bool) -> Option<(Code, Option<Taken>)> {
+        self.slim_of(pack.narrow().filter(|_| narrow)).or_else(|| self.slim_of(pack.slim()))
+    }
+
+    fn slim_of(&self, all: Option<&Slim>) -> Option<(Code, Option<Taken>)> {
         let mesh = (self.first.hash, &*self.first.code);
-        let all = pack.slim().filter(|_| self.first.stage == Stage::Mesh)?;
+        let all = all.filter(|_| self.first.stage == Stage::Mesh)?;
         let (first, pixel) = match &self.pixel {
             Pixel::None => return Some((all.pair(mesh, None)?.0, None)),
             Pixel::MaskAlone => (all.pair(mesh, None)?.0, Taken::MaskAlone),
@@ -897,8 +936,8 @@ impl Programs {
     }
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
-    fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
-        if let Some(slim) = self.slim(pack) {
+    fn code(&self, pack: &Pack, narrow: bool) -> Result<(Code, Option<Taken>), String> {
+        if let Some(slim) = self.slim(pack, narrow) {
             return Ok(slim);
         }
         let first = &self.first;
@@ -962,11 +1001,17 @@ struct Recipe {
     lasting: bool,
 }
 
+/// `CAIPI_PC_NAMES=1`: pipelines have their programs' names, for a trace of the card.
+fn named() -> bool {
+    static NAMED: OnceLock<bool> = OnceLock::new();
+    *NAMED.get_or_init(|| std::env::var_os("CAIPI_PC_NAMES").is_some_and(|v| v == "1"))
+}
+
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, narrow: bool) -> Result<(ID3D12PipelineState, bool), String> {
         let make = || {
-            let (first, pixel) = self.programs.code(pack)?;
+            let (first, pixel) = self.programs.code(pack, narrow)?;
             let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             let name = self.name_with(&first, pixel.as_deref());
             if let Some(blob) = compiled.get(name) {
@@ -993,7 +1038,7 @@ impl Recipe {
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
         let keep = || {
-            let (first, pixel) = self.programs.code(pack)?;
+            let (first, pixel) = self.programs.code(pack, slim::NARROW.on())?;
             let name = self.name_with(&first, pixel.as_deref());
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {
@@ -1029,7 +1074,12 @@ impl Recipe {
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
+        let made = self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })?;
+        if named() {
+            // SAFETY: a name for whoever looks at a trace; the text is copied.
+            let _ = unsafe { made.SetName(&HSTRING::from(self.programs.to_string())) };
+        }
+        Ok(made)
     }
 
     /// Has `make` make it by its description.
@@ -1722,6 +1772,14 @@ pub(crate) mod tests {
         assert!(pipelines.keep(&described(77, None, depth_alone()), false).unwrap_err().contains("no finished vertex program"));
         assert_eq!((pipelines.stats().made, lock(&pipelines.shared.all).len()), (0, 0));
         drop(pipelines);
+        // Of a list too long to be made ahead the rest is kept too, and none of it stays in memory.
+        let list: Vec<_> = (1..=9).map(|m| (with_mask(m), false)).collect();
+        let programs = super::super::programs::Programs::new(Pipelines::with(&device, pack.clone(), 0, Some(open())).unwrap().at_most(4), Box::new(|_| None), Duration::ZERO);
+        // (1, 2 and 3 have their place; 4 and 5 are there.)
+        assert_eq!([(); 2].map(|()| programs.keep_the_rest(&list)), [4, 0]);
+        assert_eq!((programs.pipelines.stats().made, lock(&programs.pipelines.shared.all).len()), (0, 0));
+        drop(programs);
+        assert_eq!(run(&[6, 7, 8, 9]), (4, 4));
         // Under a name stands what belongs to another: the driver, or the API in front of it, refuses it, and it is made anew.
         let files = open();
         let names: Vec<Name> = [1, 2].map(|m| {
@@ -2161,11 +2219,66 @@ pub(crate) mod tests {
                 let picture = card.draw(&made, true, |from| panic!("{from:?}"));
                 assert!(picture.iter().flatten().all(|d| (d - want).abs() < 1e-4), "{pixel:?} {quad}: {picture:?}");
                 let recipe = made.recipe.as_ref().unwrap();
-                let (first, second) = recipe.programs.code(pack).unwrap();
+                let (first, second) = recipe.programs.code(pack, true).unwrap();
                 let handed: u32 = values::handed_on(&first).unwrap().iter().map(|v| v.to_string().split(", ").nth(1).unwrap().len() as u32 - 1).sum();
                 (recipe.name_with(&first, second.as_deref()), handed)
             });
             assert_eq!((a != b, handed_a > handed_b), (is_slim, is_slim), "{pixel:?} {quad}");
+        }
+        assert_eq!(complaints(&device), Vec::<String>::new());
+    }
+
+    /// A pair with two values of sixteen bits in one, which its pixel program mixes from the three corners itself, draws what the usual one does, whose
+    /// corners all have other values: to a hundred-thousandth, everywhere. The other file still has the pairs this one does not.
+    #[test]
+    fn values_of_sixteen_bits_side_by_side_draw_the_same() {
+        let mesh = |values: &str, sets: &str| {
+            format!(
+                "struct V {{ float4 at : SV_Position; {values} }};
+                [outputtopology(\"triangle\")] [numthreads(1, 1, 1)] void main(out vertices V v[3], out indices uint3 t[1]) {{
+                    static const float3 corner[3] = {{ float3(-1, 1, 1), float3(-1.5, -7, 2), float3(9, 3, 3) }};
+                    static const float2 two[3] = {{ float2(0.125, 0.5), float2(0.75, 0.0625), float2(0.25, 0.9375) }};
+                    SetMeshOutputCounts(3, 1); t[0] = uint3(1, 0, 2);
+                    for (uint n = 0; n < 3; ++n) {{ v[n].at = float4(corner[n].xy, 0.75 * corner[n].z, corner[n].z); {sets} }} }}"
+            )
+        };
+        let pixel = |takes: &str, value: &str| format!("float main(float4 at : SV_Position, {takes}) : SV_Depth {{ {value} }}");
+        let (Some(device), Some(whole)) = (device(), compiled("ms_6_5", &mesh("float2 a : A;", "v[n].a = two[n];"))) else { return };
+        let both = compiled("ms_6_5", &mesh("nointerpolation uint pk : PK;", "v[n].pk = f32tof16(two[n].x) | f32tof16(two[n].y) << 16;")).unwrap();
+        let takes = ["return a.x;", "return a.y;"].map(|v| compiled("ps_6_5", &pixel("float2 a : A", v)).unwrap());
+        let taking = [0, 16].map(|by| {
+            let value = format!(
+                "float3 c = float3(f16tof32(GetAttributeAtVertex(pk, 0) >> {by}), f16tof32(GetAttributeAtVertex(pk, 1) >> {by}), f16tof32(GetAttributeAtVertex(pk, 2) >> {by}));
+                return mad(b.z, c.z - c.x, mad(b.y, c.y - c.x, c.x));"
+            );
+            compiled("ps_6_5", &pixel("nointerpolation uint pk : PK, float3 b : SV_Barycentrics", &value)).unwrap()
+        });
+        let programs = [
+            (1, 4, 0, Data::of(MESH).written(), whole.clone()),
+            (8, 2, 0, Data::of(PIXEL).written(), takes[0].clone()),
+            (9, 2, 0, Data::of(PIXEL).written(), takes[1].clone()),
+        ];
+        let none = u32::MAX;
+        let codes = [(both, whole), (taking[0].clone(), takes[0].clone()), (taking[1].clone(), takes[1].clone())];
+        let path = std::env::temp_dir().join(format!("caipi_narrow_drawn_{}.pack", std::process::id()));
+        std::fs::write(&path, super::super::slim::tests::written(&[(1, 8, [0, 1, none]), (1, 9, [0, 2, none])], &codes)).unwrap();
+        let usual = Arc::new(pack("narrow-usual", &programs));
+        let narrow = Arc::new(pack("narrow", &programs).with_narrow(Some(path.clone())));
+        let _ = std::fs::remove_file(&path);
+        complaints(&device);
+        let card = Card::new(device.clone());
+        let [before, after] = [usual, narrow].map(|pack| Pipelines::new(&device, pack, 1).unwrap());
+        for pixel in [8, 9] {
+            let of = Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(pixel), graphics: Some(depth_alone()) };
+            let [a, b] = [&before, &after].map(|pipelines| {
+                let made = pipelines.get(&of, false);
+                assert_eq!(made.recipe.as_ref().unwrap().programs.narrow(&pipelines.shared.pack), std::ptr::eq(pipelines, &after));
+                card.draw(&made, true, |from| panic!("{from:?}"))
+            });
+            let all: Vec<(f32, f32)> = a.into_iter().flatten().zip(b.into_iter().flatten()).collect();
+            let (least, most) = all.iter().fold((1f32, 0f32), |(l, m), (a, _)| (l.min(*a), m.max(*a)));
+            assert!(most - least > 0.1, "{pixel}: the corners differ, the picture {least} to {most}");
+            assert!(all.iter().all(|(a, b)| (a - b).abs() < 1e-5), "{pixel}: {all:?}");
         }
         assert_eq!(complaints(&device), Vec::<String>::new());
     }
@@ -2380,7 +2493,7 @@ pub(crate) mod tests {
         went.print(began);
     }
 
-    /// Every pair of the file of slim programs (`CAIPI_TEST_SLIM`), one pipeline of the game's for each and form, `CAIPI_NATIVE_PART=2/10` of them: made,
+    /// Every pair of the file of slim programs (`CAIPI_TEST_SLIM`; that of sixteen bits side by side does as well), one pipeline of the game's for each and form, `CAIPI_NATIVE_PART=2/10` of them: made,
     /// with nothing to complain about, and really of the slim programs.
     #[test]
     #[ignore = "needs the pack, the list of the game's pipelines and the slim programs; minutes"]
@@ -2389,15 +2502,15 @@ pub(crate) mod tests {
         let (part, of) = std::env::var("CAIPI_NATIVE_PART").ok().and_then(|p| p.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((1, 1));
         let device = chosen_device(false);
         let pack = Arc::new(Pack::open(&real()).unwrap().with_slim(std::env::var_os("CAIPI_TEST_SLIM").map(Into::into)));
-        assert!(pack.slim().is_some_and(|s| s.pairs() > 1000));
+        assert!(pack.slim().is_some_and(|s| s.pairs() > 100));
         let all = created::pipelines(&real().with_extension("pipelines")).unwrap();
         let (mut pairs, mut chosen) = (std::collections::BTreeSet::new(), Vec::new());
         for p in all.iter().filter(|p| p.mesh.is_some()) {
-            if !pairs.contains(&(p.mesh, p.pixel)) && Programs::of(&pack, p, false).is_ok_and(|programs| programs.slim(&pack).is_some()) {
+            if !pairs.contains(&(p.mesh, p.pixel)) && Programs::of(&pack, p, false).is_ok_and(|programs| programs.slim(&pack, false).is_some()) {
                 pairs.insert((p.mesh, p.pixel));
                 chosen.push((p, false));
                 if p.pixel.is_some() {
-                    assert!(Programs::of(&pack, p, true).unwrap().slim(&pack).is_some(), "{:x?}", (p.mesh, p.pixel));
+                    assert!(Programs::of(&pack, p, true).unwrap().slim(&pack, false).is_some(), "{:x?}", (p.mesh, p.pixel));
                     chosen.push((p, true));
                 }
             }

@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::asked;
+use super::behind::{Behind, Carry, Load};
 use super::by_turns::ByTurns;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
@@ -31,7 +33,7 @@ use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{Bound, Range, Tracker};
+use super::layouts::{Bound, Range, Tracker, done};
 use super::listing;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
@@ -144,6 +146,9 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
+            if asked::on() {
+                asked::said(kind, count, records);
+            }
             if kind != 1 {
                 said.push(Said::Memory);
                 continue;
@@ -172,6 +177,12 @@ pub(crate) trait Lists: Send + Sync {
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
     /// Whether the card is through with every list that was begun before `when`, and none of those is still being recorded.
     fn through(&self, when: Instant) -> bool;
+    /// Who carries rows for the title's processor behind the frame, if anybody does.
+    fn behind(&self) -> Option<&Behind> {
+        None
+    }
+    /// They go when the lists are through that were sent so far, and those that go out with the engine's list `token`.
+    fn after(&self, _: Carry, _: usize) {}
 }
 
 /// Everything recorders share.
@@ -197,6 +208,8 @@ pub(crate) struct Renderer {
     whys: Mutex<HashMap<String, u64>>,
     /// Whether arguments that come from what the last ones came from are left as they are ([`Last`]): `CAIPI_PC_SAME`.
     same: ByTurns,
+    /// Whether barriers wait for what was done and nothing else ([`super::layouts::done`]): `CAIPI_PC_WAITS=1`.
+    waits: ByTurns,
 }
 
 /// Makes the numbers since the start ([`Counts`], for all recorders) and those a recorder has counted since it gave its own in ([`Tally`]). A line
@@ -329,6 +342,7 @@ impl Renderer {
             counts: Counts::default(),
             whys: Mutex::default(),
             same: ByTurns::of("CAIPI_PC_SAME"),
+            waits: ByTurns::says(Some(std::env::var("CAIPI_PC_WAITS").as_deref().unwrap_or("0"))),
         })
     }
 
@@ -480,11 +494,12 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy)",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy; they wait only for what was done: {})",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
-            n(&c.handed)
+            n(&c.handed),
+            self.waits.next()
         ) + &format!(
             "; {} draws and dispatches with the program of the one before, {} of them with its tables (what stays as it was is left alone: {})",
             n(&c.same),
@@ -651,6 +666,8 @@ pub(crate) struct Recorder {
     /// The engine's block of the context's queue.
     block: usize,
     compute_queue: bool,
+    /// What goes to the title's processor behind the list that is open.
+    pub(super) carry: Option<Carry>,
     open: Option<Open>,
     /// The engine's list that has ours run.
     token: usize,
@@ -733,6 +750,7 @@ impl Recorder {
             ctx,
             block: ctx + if compute_queue { engine::COMPUTE_BLOCK } else { engine::GRAPHICS_BLOCK },
             compute_queue,
+            carry: None,
             open: None,
             token: 0,
             number: 0,
@@ -892,6 +910,7 @@ impl Recorder {
             self.copies.clear();
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
+        self.tracker.narrow = r.waits.on();
         self.tracker.enter();
         true
     }
@@ -938,6 +957,9 @@ impl Recorder {
             self.tally.lists += 1;
             crash::sent(&mut open);
             r.lists.send(open, self.token);
+            if let Some(carry) = self.carry.take() {
+                r.lists.after(carry, self.token);
+            }
         } else {
             self.tracker.forget();
             self.tally.wasted += 1;
@@ -1040,7 +1062,7 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Memory => self.tracker.memory_for(asked::SAID),
             }
         }
     }
@@ -1051,7 +1073,7 @@ impl Recorder {
         let [before, after] = layouts;
         // What a copy or shaders wrote, without a change of our layout to wait for it.
         if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
+            self.tracker.memory_for(asked::AFTER_WRITES);
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
@@ -1112,7 +1134,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, done::DRAWS);
             let counted = if listing::on() { list.drained(|l| listing::count(l)) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1187,7 +1209,7 @@ impl Recorder {
             if (outside().wants_rays)() && self.program.as_ref().is_some_and(|(_, p)| p.is_compute(camera::PROGRAM)) {
                 self.tell_camera(pipe);
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, done::DISPATCHES);
             let began = slow::begins();
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),

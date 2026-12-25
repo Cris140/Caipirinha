@@ -34,6 +34,12 @@
 //! The card counts a typed view's texels from its buffer's beginning. Texels of three floats begin on any four bytes of the game's buffers,
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
+//!
+//! The card looks up where a page of its addresses lies, and remembers so many pages: of 64 KiB what 1 GiB takes, and with more in use at a time each
+//! look costs more than the read (scattered reads over 1.5 GiB took 16 times as long, over 3 GiB 93 times). Where 2 MiB of addresses show 2 MiB of a
+//! heap in a row and both begin on 2 MiB, that is one page to it, and nothing was lost up to 3 GiB. So granules are dealt out by such **large pages**
+//! ([`Block`]): the first one used of 2 MiB of the span brings memory for all 32, and what comes later in it is mapped already. It takes more memory, for
+//! those nobody uses. `CAIPI_PC_LARGE=1` turns it on.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -71,6 +77,10 @@ const KEPT: u64 = 300;
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+/// Granules of a large page.
+const LARGE: u64 = 32;
+/// Second addresses that stay for granules by themselves, when whole large pages have some.
+const SINGLE: u32 = 6144;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -120,6 +130,35 @@ impl Tiles {
     }
 }
 
+/// 2 MiB of the span with 2 MiB of a heap behind them.
+struct Block {
+    heap: u32,
+    /// The first of the heap's tiles.
+    from: u32,
+    /// How many of its granules hold something.
+    used: u32,
+    /// The queue was told of all of it.
+    mapped: bool,
+    /// The first of its second addresses.
+    second: Option<u32>,
+}
+
+impl Block {
+    fn tile(&self, g: u64) -> (u32, u32) {
+        (self.heap, self.from + (g % LARGE) as u32)
+    }
+}
+
+/// `CAIPI_PC_LARGE=1`.
+fn large() -> bool {
+    static LARGE: OnceLock<bool> = OnceLock::new();
+    *LARGE.get_or_init(|| {
+        let on = std::env::var_os("CAIPI_PC_LARGE").is_some_and(|v| v == "1");
+        tracing::info!("PC renderer: memory behind the addresses by 2 MiB (CAIPI_PC_LARGE) {}", if on { "on" } else { "off" });
+        on
+    })
+}
+
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
 type Place = (u32, u8, u32);
 
@@ -146,6 +185,9 @@ struct Second {
     from: u64,
     granules: u32,
     used: u32,
+    /// From here on they are for whole large pages, and which of those are free again.
+    top: u32,
+    whole: Vec<u32>,
     /// The first of them for some granules in a row (the first one's number and how many).
     of: HashMap<(u64, u32), u32>,
     /// All of them that show a granule.
@@ -167,6 +209,10 @@ struct Backing {
     shown: HashMap<Place, (u32, u32)>,
     /// Tiles with nothing in them: heap and number.
     free: BTreeSet<(u32, u32)>,
+    /// Memory is dealt out by large pages: the 2 MiB of the span that have some, and halves of heaps with nothing in them (heap, first tile).
+    large: bool,
+    blocks: HashMap<u64, Block>,
+    halves: BTreeSet<(u32, u32)>,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -175,6 +221,18 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+}
+
+impl Backing {
+    /// Granules there is memory for.
+    fn room(&self) -> usize {
+        self.free.len() + self.halves.len() * LARGE as usize
+    }
+
+    /// The large page a granule's memory lies in, if that is one.
+    fn block_of(&self, g: u64) -> Option<&Block> {
+        self.blocks.get(&(g / LARGE)).filter(|k| self.places.get(&g) == Some(&k.tile(g)))
+    }
 }
 
 /// Who needs the title's own memory in a granule.
@@ -368,7 +426,7 @@ fn second() -> Option<Second> {
             // (Reservations begin on granules.)
             let granules = (bytes / GRANULE) as u32;
             tracing::info!("PC renderer: {} MiB of short addresses for constants, from {at:#x}", bytes >> 20);
-            return Some(Second { from: at, granules, used: 0, of: HashMap::new(), at: HashMap::new(), free: BTreeMap::new() });
+            return Some(Second { from: at, granules, used: 0, top: granules, whole: Vec::new(), of: HashMap::new(), at: HashMap::new(), free: BTreeMap::new() });
         }
     }
     None
@@ -393,13 +451,25 @@ impl Second {
         if let Some(n) = self.free.get_mut(&count).and_then(Vec::pop) {
             return Some(n);
         }
-        if self.used + count <= self.granules {
+        if self.used + count <= self.top {
             self.used += count;
             return Some(self.used - count);
         }
         let (long, n) = self.free.range_mut(count + 1..).find_map(|(&long, all)| Some((long, all.pop()?)))?;
         self.free.entry(long - count).or_default().push(n + count);
         Some(n)
+    }
+
+    /// Second addresses for a large page: they begin on 2 MiB too.
+    fn take_whole(&mut self) -> Option<u32> {
+        self.whole.pop().or_else(|| {
+            let begins = u64::from(self.top) + self.from / GRANULE;
+            let from = self.top.checked_sub(LARGE as u32 + (begins % LARGE) as u32)?;
+            (from >= self.used + SINGLE).then(|| {
+                self.top = from;
+                from
+            })
+        })
     }
 
     /// The memory behind a granule is gone: so are the second addresses with it. How many granules of them.
@@ -485,6 +555,9 @@ impl Space {
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
                 free: BTreeSet::new(),
+                large: large(),
+                blocks: HashMap::new(),
+                halves: BTreeSet::new(),
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
@@ -1131,7 +1204,27 @@ impl Space {
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
                 self.set_also_before(g, false);
-                b.free.insert(tile);
+                let block = b.blocks.get_mut(&(g / LARGE)).filter(|k| k.tile(g) == tile);
+                let whole = block.is_some();
+                let empty = block.is_some_and(|k| {
+                    k.used -= 1;
+                    k.used == 0
+                });
+                if !whole {
+                    b.free.insert(tile);
+                }
+                if empty && let Some(k) = b.blocks.remove(&(g / LARGE)) {
+                    b.halves.insert((k.heap, k.from));
+                    if let (Some(second), Some(n)) = (&mut b.second, k.second) {
+                        for g in g / LARGE * LARGE..(g / LARGE + 1) * LARGE {
+                            if let Some(p) = self.part(g / PER) {
+                                p.second[(g % PER) as usize].store(0, Release);
+                            }
+                        }
+                        second.whole.push(n);
+                        self.counts.second.fetch_sub(LARGE, Relaxed);
+                    }
+                }
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
                         p.second[(g % PER) as usize].store(0, Release);
@@ -1147,7 +1240,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.room() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1177,7 +1270,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.room() < LOW);
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1218,7 +1311,12 @@ impl Space {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
-        b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        let tiles = (HEAP / GRANULE) as u32;
+        if b.large {
+            b.halves.extend((0..tiles).step_by(LARGE as usize).map(|t| (n, t)));
+        } else {
+            b.free.extend((0..tiles).map(|t| (n, t)));
+        }
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
@@ -1255,6 +1353,7 @@ impl Space {
             b.free.remove(&(n, t as u32));
             places.extend(shows.into_iter().filter(|p| b.shown.get(p) == Some(&(n, t as u32)) && b.shown.remove(p).is_some()));
         }
+        b.halves.retain(|h| h.0 != n);
         b.vacant.insert(n);
         places.sort_unstable();
         for of_window in places.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
@@ -1300,6 +1399,50 @@ impl Space {
         found.filter(|_| n > 1 || from != first || to != last).map(|(heap, t)| (t..t + n).map(move |t| (heap, t)))
     }
 
+    /// The memory of a granule that has none, out of the large page there or of a new one. `None`: something else lies in these 2 MiB that has memory by
+    /// itself, or there are no large pages. `more`: the bytes the granule is wanted for go on behind this large page.
+    fn of_a_large_page(&self, b: &mut Backing, g: u64, more: bool) -> Result<Option<(u32, u32)>, String> {
+        if !b.large {
+            return Ok(None);
+        }
+        let n = g / LARGE;
+        if let Some(k) = b.blocks.get_mut(&n) {
+            k.used += 1;
+            return Ok(Some(k.tile(g)));
+        }
+        if (n * LARGE..(n + 1) * LARGE).any(|g| b.places.contains_key(&g)) {
+            return Ok(None);
+        }
+        if b.halves.is_empty() {
+            self.heap_at_once(b)?;
+        }
+        // (The one beside a neighbour's: a buffer that lies in both is one piece for the processor then.)
+        let other = LARGE as u32;
+        let beside = |n: Option<u64>, from: u32| {
+            let k = b.blocks.get(&n?).filter(|k| k.from != from)?;
+            Some((k.heap, from)).filter(|h| b.halves.contains(h))
+        };
+        let found = beside(n.checked_sub(1), other)
+            .or_else(|| beside(Some(n + 1), 0))
+            .or_else(|| b.halves.iter().copied().find(|&(heap, from)| more && from == 0 && b.halves.contains(&(heap, other))))
+            .or_else(|| b.halves.first().copied());
+        let Some((heap, from)) = found else { return Err("no large page".into()) };
+        b.halves.remove(&(heap, from));
+        let k = Block { heap, from, used: 1, mapped: false, second: None };
+        let tile = k.tile(g);
+        b.blocks.insert(n, k);
+        Ok(Some(tile))
+    }
+
+    /// A heap for whoever cannot wait.
+    fn heap_at_once(&self, b: &mut Backing) -> Result<(), String> {
+        let hurry = std::time::Instant::now();
+        Self::deal(b, self.another()?);
+        self.counts.at_once.fetch_add(1, Relaxed);
+        slow::spent(On::Heaps, hurry.elapsed());
+        Ok(())
+    }
+
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
     fn back_locked(&self, b: &mut Backing, address: u64, len: u64, instead: bool) -> Result<(), String> {
         if !Self::holds(address, len) || len > STEP {
@@ -1312,7 +1455,8 @@ impl Space {
         let began = std::time::Instant::now();
         let (mut fresh, mut over_seam): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
         let mut runs = Runs::default();
-        let mut row = self.row(b, address, len, instead);
+        let mut row = if b.large { None } else { self.row(b, address, len, instead) };
+        let mut large: Vec<u64> = Vec::new();
         for (g, over) in Self::touched(address, len) {
             // (Shown in place: that is its memory.)
             if !instead && self.shown_at(g) != 0 {
@@ -1321,21 +1465,37 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    if b.free.is_empty() {
-                        let hurry = std::time::Instant::now();
-                        Self::deal(b, self.another()?);
-                        self.counts.at_once.fetch_add(1, Relaxed);
-                        slow::spent(On::Heaps, hurry.elapsed());
-                    }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = match row.as_mut().and_then(Iterator::next).filter(|t| b.free.remove(t)) {
-                        Some(tile) => tile,
-                        None => b.free.pop_first().ok_or("no tile")?,
+                    let more = (address + len.max(1) - 1) / GRANULE / LARGE > g / LARGE;
+                    let tile = if let Some(tile) = self.of_a_large_page(b, g, more)? {
+                        tile
+                    } else {
+                        if b.free.is_empty() {
+                            if b.halves.is_empty() {
+                                self.heap_at_once(b)?;
+                            }
+                            if let Some((heap, from)) = b.halves.pop_last() {
+                                b.free.extend((from..from + LARGE as u32).map(|t| (heap, t)));
+                            }
+                        }
+                        // (The first ones first: the heaps behind them run empty.)
+                        match row.as_mut().and_then(Iterator::next).filter(|t| b.free.remove(t)) {
+                            Some(tile) => tile,
+                            None => b.free.pop_first().ok_or("no tile")?,
+                        }
                     };
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
-                runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
+                match b.block_of(g) {
+                    None => runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]),
+                    // (Once for all of it.)
+                    Some(k) if !k.mapped && large.last() != Some(&(g / LARGE)) => {
+                        let first = g / LARGE * LARGE;
+                        runs.0.push(Run { window: first / PER, earlier: 0, to: (first % PER) as u32, heap: k.heap, from: k.from, tiles: LARGE as u32 });
+                        large.push(g / LARGE);
+                    }
+                    Some(_) => {}
+                }
                 if let Some(second) = &b.second {
                     for &n in second.at.get(&g).into_iter().flatten() {
                         runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + n, b.places[&g]);
@@ -1353,7 +1513,12 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        for n in large {
+            if let Some(k) = b.blocks.get_mut(&n) {
+                k.mapped = true;
+            }
+        }
+        if b.room() < LOW && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -1424,22 +1589,29 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
-        let cpu = heaps[0].1.cpu;
+        // (With large pages a heap begins where one does: so many of its first tiles are nobody's.)
+        let ahead = |g: u64| if b.large { g % LARGE } else { 0 };
+        let (off, off_own) = (if card == 0 { 0 } else { ahead(from) }, ahead(from + card));
+        let heaps = self.in_a_row((off + card) * GRANULE, own * GRANULE)?;
+        let cpu = heaps[0].1.cpu + (off * GRANULE) as usize;
         let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
-        let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
+        let copy = (own != 0).then(|| self.heap((off_own + own) * GRANULE)).transpose()?;
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        let cached = copy
+            .as_ref()
+            .map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu + (off_own * GRANULE) as usize, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+        for (heap, tile, count, off) in [(first, 0, card, off), (second, card, own, off_own)].into_iter().filter(|(_, _, count, _)| *count != 0) {
+            let to = (address % STEP / GRANULE + tile) as u32;
+            runs.push(Run { window: address / STEP, earlier: 0, to, heap, from: off as u32, tiles: count as u32 });
             for t in 0..count {
-                b.places.insert(from + tile + t, (heap, t as u32));
-                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
+                b.places.insert(from + tile + t, (heap, (off + t) as u32));
+                let shows = self.seen_earlier(from + tile + t);
+                runs.extend(shows.map(|(window, earlier, to)| Run { window, earlier, to, heap, from: (off + t) as u32, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
@@ -1461,7 +1633,7 @@ impl Space {
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
         let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
-        if u64::from(second.used) + count > u64::from(second.granules) {
+        if u64::from(second.used) + count > u64::from(second.top) {
             return Err(format!("{} MiB of low addresses are too few", u64::from(second.granules) * GRANULE >> 20));
         }
         let short = second.from + u64::from(second.used) * GRANULE;
@@ -1519,6 +1691,7 @@ impl Space {
         let second = b.second.as_mut()?;
         let (from, window) = (second.from, second.from / STEP);
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
+        let mut fresh = None;
         let known = |n: u32| {
             if let Some(a) = alone {
                 a.store(n + 1, Release);
@@ -1528,6 +1701,26 @@ impl Space {
             known(n);
             return place(n);
         }
+        // (All of a large page has its own at once: that is one page of the card's too.)
+        if first / LARGE == (first + u64::from(count) - 1) / LARGE
+            && let Some(k) = b.blocks.get_mut(&(first / LARGE)).filter(|k| k.mapped)
+            && (first..first + u64::from(count)).all(|g| b.places.get(&g).is_none_or(|t| *t == k.tile(g)))
+        {
+            let (heap, tile) = (k.heap, k.from);
+            let n = k.second.or_else(|| second.take_whole().inspect(|&n| fresh = Some(n)));
+            k.second = n;
+            if let Some(n) = n {
+                if fresh.is_some() {
+                    self.counts.second.fetch_add(LARGE, Relaxed);
+                    self.window(window).ok()?;
+                    self.map(b, vec![Run { window, earlier: 0, to: (from % STEP / GRANULE) as u32 + n, heap, from: tile, tiles: LARGE as u32 }]).ok()?;
+                }
+                let n = n + (first % LARGE) as u32;
+                known(n);
+                return place(n);
+            }
+        }
+        let second = b.second.as_mut()?;
         let Some(n) = second.take(count) else {
             self.no_more.store(true, Relaxed);
             return None;
@@ -1692,14 +1885,15 @@ impl Space {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
-        let (for_good, (dealt, empty, half)) = {
+        let (for_good, (dealt, empty, half), large) = {
             let b = self.lock();
+            let large = b.large.then(|| (b.blocks.len(), b.blocks.values().map(|k| u64::from(k.used)).sum::<u64>(), b.free.len(), b.halves.len()));
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
                 (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2))
             });
-            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
+            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, large)
         };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({} MiB made in ordinary memory; {dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
@@ -1736,6 +1930,9 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
+            + &large.map_or(String::new(), |(blocks, used, single, free)| {
+                format!("; large pages: {blocks} with {} MiB in use, {free} free; {single} granules free by themselves", used * GRANULE >> 20)
+            })
     }
 }
 
@@ -1753,7 +1950,7 @@ mod tests {
 
     #[test]
     fn short_addresses_run_out_and_are_dealt_out_again() {
-        let mut s = Second { from: 0, granules: 8, used: 0, of: HashMap::new(), at: HashMap::new(), free: BTreeMap::new() };
+        let mut s = Second { from: 0, granules: 8, used: 0, top: 8, whole: Vec::new(), of: HashMap::new(), at: HashMap::new(), free: BTreeMap::new() };
         assert_eq!([1, 3, 4].map(|n| s.take(n)), [Some(0), Some(1), Some(4)]);
         assert_eq!(s.take(1), None);
         // A row of three that is free again gives three single ones.
@@ -1766,7 +1963,7 @@ mod tests {
         let gib = 1u64 << 30;
         space.hold(5 * gib, 256).expect("held");
         let first = space.short(5 * gib, 256).expect("a short address");
-        let left = |n| space.lock().second.as_mut().expect("the stretch").granules = n;
+        let left = |n| space.lock().second.as_mut().expect("the stretch").top = n;
         left(1);
         assert_eq!(space.short(7 * gib, 256), None);
         {
@@ -1927,6 +2124,105 @@ mod tests {
         // SAFETY: as above.
         assert!((0..8).all(|_| unsafe { space.read(at, to.as_mut_ptr(), to.len() as u64) }));
         println!("{:.0} MiB a second", (8 * bytes.len()) as f64 / f64::from(1 << 20) / began.elapsed().as_secs_f64());
+    }
+
+    /// Buffers of all sizes come and go at random, for hundreds of frames, with an arena in between: whatever address the card reads one by it finds
+    /// what was written last. By granules and by large pages.
+    #[test]
+    fn buffers_come_and_go_and_the_card_reads_what_is_there() {
+        let Some(gpu) = Gpu::get() else { return };
+        for large in [false, true] {
+            let space = Space::new(&gpu.device).expect("the space");
+            space.lock().large = large;
+            let mut s = 12345u64;
+            let mut any = |below: u64| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) % below
+            };
+            // (Over the seam of two windows, and with an arena that begins and ends within a large page others lie in.)
+            let base = (5u64 << 30) + (2 << 30) - (24 << 20);
+            let (arena, arena_len) = (base + (9 << 20) + 5 * GRANULE, 43 * GRANULE);
+            let mut there: Vec<(u64, u64, u8, u64)> = Vec::new();
+            let (mut looked, mut large_ones) = (0, 0);
+            for frame in 0..400u64 {
+                if frame == 40 {
+                    // (As in the title: before anything else lies there.)
+                    there.retain(|&(a, len, ..)| {
+                        let out = a + len <= arena / GRANULE * GRANULE || a >= arena + arena_len;
+                        if !out {
+                            space.let_go(a, len);
+                        }
+                        out
+                    });
+                    (0..FRAMES).for_each(|_| space.frame());
+                    let cpu = space.arena(arena, arena_len, 11 * GRANULE, 20 * GRANULE).expect("the arena");
+                    // SAFETY: inside the arena's mapping.
+                    unsafe { std::ptr::write_bytes(cpu as *mut u8, 0xa7, arena_len as usize) };
+                    // SAFETY: as above, and nobody writes there.
+                    assert!(unsafe { space.written_back(cpu + 20 * GRANULE as usize, 23 * GRANULE as usize) });
+                }
+                for _ in 0..any(14) {
+                    let len = [300, 5000, GRANULE, 3 * GRANULE + 17, 40 * GRANULE][any(5) as usize] + any(4000) / 4 * 4;
+                    let a = base + any((48 << 20) / 256) * 256;
+                    let free = |b: u64, n: u64| a + len <= b || b + n <= a;
+                    if there.iter().all(|&(b, n, ..)| free(b, n)) && free(arena, arena_len) {
+                        space.hold(a, len).expect("held");
+                        let bytes = vec![any(255) as u8 + 1; len as usize];
+                        // SAFETY: our own vector.
+                        unsafe { space.write(a, bytes.as_ptr(), len) }.expect("written");
+                        there.push((a, len, bytes[0], frame));
+                    }
+                }
+                for _ in 0..any(8) {
+                    if !there.is_empty() {
+                        let (a, len, ..) = there.swap_remove(any(there.len() as u64) as usize);
+                        space.let_go(a, len);
+                    }
+                }
+                space.frame();
+                large_ones = large_ones.max(space.lock().blocks.len());
+                if frame % 10 != 9 {
+                    continue;
+                }
+                for &(a, len, byte, since) in there.iter().filter(|b| b.0 / 256 % 3 == frame / 10 % 3) {
+                    let end = len.min(64);
+                    for at in [a, a + (len - end) / 4 * 4] {
+                        let (window, from) = space.place(at).expect("a window");
+                        assert!(gpu.read_buffer(window, from, end) == vec![byte; end as usize], "{at:#x} of {a:#x} from frame {since} in {frame}, large {large}");
+                    }
+                    if let Some(short) = space.short(a, len.min(4096)) {
+                        let (window, from) = space.place(short).expect("a window");
+                        assert!(gpu.read_buffer(window, from, end) == vec![byte; end as usize], "the short one of {a:#x} from {since} in {frame}, large {large}");
+                    }
+                    if let Some((window, from, room)) = space.on_twelve(a, len) {
+                        assert!(from % 12 == 0 && room >= len.min(256));
+                        assert!(gpu.read_buffer(window, from, end) == vec![byte; end as usize], "by twelves {a:#x} from {since} in {frame}, large {large}");
+                    }
+                    looked += 1;
+                }
+                if frame > 40 {
+                    for at in [0, 10, 11, 19, 20, 42] {
+                        let (window, from) = space.place(arena + at * GRANULE).expect("a window");
+                        assert!(gpu.read_buffer(window, from, 64) == [0xa7; 64], "the arena's {at} in {frame}, large {large}");
+                    }
+                    let (window, from) = space.place(space.short(arena + 3 * GRANULE, 64).expect("a short one")).expect("a window");
+                    assert!(gpu.read_buffer(window, from, 64) == [0xa7; 64], "the arena's short one in {frame}, large {large}");
+                }
+            }
+            println!("{looked} looked at, {large_ones} large pages at the most: {}", space.line());
+            assert!(looked > 200 && (large_ones > 10) == large);
+            // All of it goes, and nothing is left in the books.
+            for (a, len, ..) in there.drain(..) {
+                space.let_go(a, len);
+            }
+            (0..FRAMES + 1).for_each(|_| space.frame());
+            let b = space.lock();
+            assert!(b.blocks.is_empty() && b.places.len() as u64 == arena_len.div_ceil(GRANULE));
+            assert_eq!(b.heaps.iter().map(|h| h.used).sum::<u32>(), 0);
+            drop(b);
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
     }
 
     #[test]

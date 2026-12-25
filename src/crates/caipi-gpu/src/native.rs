@@ -61,6 +61,12 @@ pub(crate) fn figures() -> Option<Figures> {
     on().then(|| NATIVE.get().map(|n| (n.figures)())).flatten()
 }
 
+/// Whether the native renderer has pipelines asked for and not made yet. (Its draws wait for theirs, and the world's first frame wants some 800: where none
+/// is on disk the title's watchdog would end the run meanwhile. `crate::pipeline` feeds it.)
+pub(crate) fn makes_pipelines() -> bool {
+    figures().is_some_and(|f| f.waiting != 0)
+}
+
 static ON: AtomicBool = AtomicBool::new(false);
 static NATIVE: OnceLock<Native> = OnceLock::new();
 

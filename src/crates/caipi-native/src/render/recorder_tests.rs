@@ -45,6 +45,7 @@ struct AtOnce {
     ran: Arc<Mutex<Ran>>,
     open: Mutex<HashMap<usize, (ID3D12CommandAllocator, Instant)>>,
     next: AtomicUsize,
+    behind: Behind,
 }
 
 impl Lists for AtOnce {
@@ -77,6 +78,18 @@ impl Lists for AtOnce {
     }
     fn through(&self, when: Instant) -> bool {
         self.open.lock().unwrap().values().all(|(_, since)| *since > when)
+    }
+    fn behind(&self) -> Option<&Behind> {
+        Some(&self.behind)
+    }
+    fn after(&self, carry: Carry, _: usize) {
+        let (b, n) = (&self.behind, carry.number);
+        super::super::mapper::tests::before(&self.gpu.device, b.queue());
+        // SAFETY: a fence of the test's. (Its list has run.)
+        unsafe {
+            b.go(carry, b.done(), 0);
+            b.done().SetEventOnCompletion(n, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        }
     }
 }
 
@@ -185,6 +198,12 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        Desk::made(name, programs, objects, "0")
+    }
+    fn with_rows_behind(name: &str, behind: bool) -> Option<Desk> {
+        Desk::made(name, &[], &[], if behind { "1" } else { "0" })
+    }
+    fn made(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object], rows_behind: &str) -> Option<Desk> {
         let gpu = Arc::new(Gpu::get()?);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
@@ -230,7 +249,7 @@ impl Desk {
             Duration::from_secs(20),
         );
         let ran = Arc::new(Mutex::new(Ran::default()));
-        let lists = AtOnce { gpu: gpu.clone(), ran: ran.clone(), open: Mutex::default(), next: AtomicUsize::new(0) };
+        let lists = AtOnce { gpu: gpu.clone(), ran: ran.clone(), open: Mutex::default(), next: AtomicUsize::new(0), behind: Behind::new(&gpu.device, ByTurns::says(Some(rows_behind))).expect("a queue for rows") };
         let r = Arc::new(Renderer::new(&gpu.device, engine, space, textures, views, programs, Arc::new(lists)).expect("the renderer"));
         let ctx = m.take(CONTEXT);
         put(ctx + at::STATUS, m.take(4));
@@ -1323,8 +1342,15 @@ fn a_texture_of_the_files_keeps_what_is_not_copied_over() {
 /// reads it; so is a level of any texture for an item of the engine's.
 #[test]
 fn the_titles_processor_finds_what_the_card_wrote() {
+    // (By turns: at the frame's end, and behind it.)
+    for behind in [0, 1] {
+        what_the_card_wrote_is_in_place(behind);
+    }
+}
+
+fn what_the_card_wrote_is_in_place(behind: u64) {
     use windows::Win32::System::Memory::*;
-    let Some(mut d) = Desk::new("in place", &[], &[]) else { return };
+    let Some(mut d) = Desk::with_rows_behind("in place", behind != 0) else { return };
     // SAFETY: memory of our own, given back below.
     let own = unsafe { VirtualAlloc(None, 4 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
     assert_ne!(own, 0);
@@ -1358,6 +1384,8 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     unsafe { d.rec.clear(1, false, false) };
     d.rec.end();
     assert_eq!(copied(&d), 0, "it goes there at the frame's end");
+    // (What lies between two rows is not the texture's.)
+    put(place as usize + 64, 0xdead_beef_u32);
     frame(&mut d);
     assert_eq!((rows(place, 256), copied(&d)), (vec![0xff00_ff00; 64], 1), "{}", d.r.line());
     // Copied into.
@@ -1405,6 +1433,10 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     d.r.space.let_go(beside, 64);
     d.r.textures.let_go(api, place);
     assert_eq!(d.r.space.hold(beside, 64), Ok(true));
+    // SAFETY: inside that memory.
+    assert_eq!(unsafe { ((place + 64) as *const u32).read_volatile() }, 0xdead_beef);
+    let frames = d.r.lists.behind().expect("there is one").line();
+    assert!(frames.contains(if behind != 0 { "on; 2 frames" } else { "off; 0 frames" }), "{frames}");
     d.rec.segment();
     d.quiet();
     drop(d);

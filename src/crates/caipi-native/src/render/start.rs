@@ -1,11 +1,12 @@
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
-use super::ahead::{Drawn, Wanted};
+use super::ahead::{self, Drawn, Lists, Wanted};
 use super::card;
 use super::compiled::{self, Compiled};
 use super::device::{self, Device, Parts};
@@ -62,9 +63,12 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 }
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
-/// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
-    let Some(folder) = folder else { return (None, None, Vec::new()) };
+/// does without: all is compiled at its first use. Behind what this PC drew with stands what others did ([`ahead::shipped`]).
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, places: &Places) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
+    let lists = Lists::asked();
+    let others = if lists.shipped { ahead::shipped(&places.programs) } else { Vec::new() };
+    let Some(folder) = folder(places) else { return (None, None, others) };
+    let folder = folder.as_path();
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
     let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
@@ -72,11 +76,20 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         let off = driver::without_its_own(device);
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
+    if !lists.own {
+        tracing::info!("PC renderer: as on a PC the game is new to: what this one drew with counts for nothing, others' list has {}", others.len());
+        return (compiled, None, others);
+    }
     match Drawn::open(folder) {
-        Ok((drawn, before)) => (compiled, Some(drawn), before),
+        Ok((drawn, before)) => {
+            let own = before.len();
+            let all = ahead::with_others(before, others);
+            tracing::info!("PC renderer: {} pipelines are made at the start: {own} this PC drew with before, the rest others did", all.len());
+            (compiled, Some(drawn), all)
+        }
         Err(why) => {
             say(why);
-            (compiled, None, Vec::new())
+            (compiled, None, others)
         }
     }
 }
@@ -90,8 +103,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     prepare::before_play(&device, places);
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("CAIPI_PC_RENDER_SWAP").map(Into::into)).with_slim(super::slim::beside(&places.programs)));
+    let (compiled, drawn, before) = kept(&device, graphics, places);
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("CAIPI_PC_RENDER_SWAP").map(Into::into)).with_slim(super::slim::beside(&places.programs)).with_narrow(super::slim::narrow_beside(&places.programs)));
     let most = std::env::var("CAIPI_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
     let space = Arc::new(Space::new(&device)?);
@@ -178,6 +191,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
+            }
+            // (Behind the game's own threads, and behind what was asked for above: most of that is a compile only where the step before play was left early.)
+            // SAFETY: this thread's own priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            let rest = r.programs.keep_the_rest(&before);
+            if rest > 0 {
+                tracing::info!("PC renderer: {rest} more pipelines that others drew with are compiled and kept");
             }
             let new = r.programs.keep(&own);
             if new > 0 {

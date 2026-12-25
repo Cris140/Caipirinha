@@ -237,11 +237,15 @@ fn ticks() -> u64 {
 
 impl State {
     fn new(base: usize, looks: Vec<Look>) -> State {
-        let (at, from) = (Instant::now(), ticks());
-        while at.elapsed() < Duration::from_millis(2) {
-            std::hint::spin_loop();
-        }
-        let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
+        // (A thread that is interrupted between its two clocks finds too few: the most of three is right.)
+        let measured = || {
+            let (at, from) = (Instant::now(), ticks());
+            while at.elapsed() < Duration::from_millis(1) {
+                std::hint::spin_loop();
+            }
+            (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6)
+        };
+        let ticks = measured().max(measured()).max(measured());
         State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::default(), looking: Alone(AtomicU32::new(0)) }
     }
 

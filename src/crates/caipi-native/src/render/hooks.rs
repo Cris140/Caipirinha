@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Rel
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
+use super::asked;
+use super::beside;
 use super::buffers::Buffers;
 use super::clock;
 use super::device::Device;
@@ -1010,7 +1012,7 @@ impl State {
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
         let mut all: Vec<String> = Vec::new();
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
+        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.lists.behind.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
             all.push(format!("PC renderer: {line}"));
         }
         // SAFETY: the engine's image.
@@ -1025,6 +1027,9 @@ impl State {
         if let Some(clock) = clock::running() {
             all.push(format!("PC renderer: {}", clock.line()));
         }
+        all.extend(asked::lines());
+        // SAFETY: the engine's image.
+        all.extend(unsafe { beside::line(self.base) }.map(|line| format!("PC renderer: {line}")));
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {
             let last = std::mem::take(&mut *self.unsaid.lock().unwrap_or_else(|e| e.into_inner()));
             all.push(format!("PC renderer: when the frame heaps last turned, the engine had not said it is done with {last}"));

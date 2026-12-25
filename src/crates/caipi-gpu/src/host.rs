@@ -15843,6 +15843,8 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The window's monitor is in variable refresh mode ([`crate::vrr`]), as seen when the swap chain was made.
+static VARIABLE_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -15868,18 +15870,22 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 fn xess_tears() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("CAIPI_XESS_ALLOW_TEARING")
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    let said = *SAID.get_or_init(|| {
+        let said = std::env::var("CAIPI_XESS_ALLOW_TEARING")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
         tracing::info!(
-            on,
             "XeSS frame generation: presents without VSync {} (CAIPI_XESS_ALLOW_TEARING)",
-            if on { "tear (ALLOW_TEARING)" } else { "flip at a refresh, without tearing" }
+            match said {
+                Some(true) => "tear (ALLOW_TEARING)",
+                Some(false) => "flip at a refresh, without tearing",
+                None => "come when they come on a monitor of variable refresh, and flip at a refresh on another",
+            }
         );
-        on
-    })
+        said
+    });
+    said.unwrap_or_else(|| VARIABLE_REFRESH.load(Ordering::Relaxed))
 }
 
 /// Outcome of polling `Host::present_sync_fence` for a target fence value.
@@ -17725,6 +17731,7 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            let mut shrunk = false;
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
                 #[link(name = "user32")]
@@ -17745,16 +17752,27 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    // The picture's size, not the buffers' (`CAIPI_PRESENT_FIT`
-                    // makes them the screen's): tearing and the borderless
-                    // window stay as they are without it.
-                    picture.0.max(width) > mw || picture.1.max(height) > mh
+                    // The buffers' size, which is what the screen is given
+                    // (`CAIPI_PRESENT_FIT` makes them the screen's or smaller);
+                    // `CAIPI_PRESENT_FIT_DIRECT=0`: the picture's.
+                    if width <= mw && height <= mh && picture != (width, height) && crate::perf_flags::present_fit_direct() {
+                        shrunk = picture.0 > mw || picture.1 > mh;
+                        false
+                    } else {
+                        picture.0.max(width) > mw || picture.1.max(height) > mh
+                    }
                 } else {
                     false
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            // Whether the monitor shows pictures when they come (G-SYNC). One that does not would show the tear.
+            let follows = crate::vrr::follows(hwnd);
+            VARIABLE_REFRESH.store(follows == Some(true), Ordering::Relaxed);
+            // A picture shrunk to the screen never tore: it only does where that shows no tear.
+            let may = !shrunk || follows == Some(true);
+            TEARING.store(!no_tearing && !oversized && may && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            tracing::info!(oversized, shrunk, variable_refresh = ?follows, "swap chain: the monitor");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17828,6 +17846,7 @@ impl Host {
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             CHAIN_WINDOW.store(hwnd.0 as usize, Ordering::Release);
+            crate::awake::keep(|| CHAIN_WINDOW.load(Ordering::Acquire));
             // Apply startup display mode (`CAIPI_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread.

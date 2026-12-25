@@ -3,8 +3,9 @@
 //!
 //! After a new driver, or on a PC that never had them, that takes many
 //! minutes, and until it is over there is no window of the title's. Without
-//! this one it looks as if nothing started. Its button stops the waiting: the
-//! title starts, and what is missing is compiled when it is first drawn with.
+//! this one it looks as if nothing started. Its button cuts the waiting short:
+//! the title starts as soon as what it is known to draw with is there, and what
+//! is missing then is compiled when it is first drawn with.
 //!
 //! It is Windows' own window for progress, on a thread of its own: the thread
 //! that asks for it is the one the title starts from, and a library that has
@@ -154,8 +155,8 @@ impl Words {
         left: ["about ", " left"],
         last: "less than a minute left",
         unknown: "working out how long it takes...",
-        stop: "Cancel = play now (the game stutters until the rest is ready).",
-        stopping: "Opening the game...",
+        stop: "Cancel = play as soon as the essential ones are ready.",
+        stopping: "Finishing the essential ones. The game opens by itself in a few minutes...",
     };
     const PORTUGUESE: Words = Words {
         title: "Caipirinha: preparando os gráficos",
@@ -163,8 +164,8 @@ impl Words {
         left: ["faltam uns ", ""],
         last: "falta menos de um minuto",
         unknown: "calculando o tempo que falta...",
-        stop: "Cancelar = jogar agora (com travadinhas até o resto ficar pronto).",
-        stopping: "Abrindo o jogo...",
+        stop: "Cancelar = jogar assim que o essencial estiver pronto.",
+        stopping: "Terminando o essencial. O jogo abre sozinho em alguns minutos...",
     };
 
     fn of(language: &str) -> Words {

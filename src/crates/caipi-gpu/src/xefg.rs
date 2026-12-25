@@ -52,6 +52,8 @@
 //! It runs on caipi's own frame numbers, input copies, HUD-less capture
 //! and swap chain making.
 
+mod even;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -586,6 +588,9 @@ impl Meter {
                 self.untagged,
                 self.pauses,
             );
+            if let Some(even) = even::line() {
+                tracing::info!("XeSS frame generation: {even}");
+            }
             let last = self.last;
             *self = Meter::new();
             self.last = last;
@@ -674,7 +679,7 @@ pub(crate) fn swap_chain(
     let code = unsafe {
         (api.set_logging)(fg, LOG_WARNING, log, null_mut());
         (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+        let code = even::watched(device, factory, || (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params));
         if code >= SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code < SUCCESS || chain.is_null() {
@@ -735,6 +740,7 @@ pub(crate) fn shut_down() {
     PRESENTS.store(false, Release);
     SHOWN_EACH.store(0, Relaxed);
     let Some(r) = held().take() else { return };
+    even::gone();
     let Some(Ok(api)) = API.get() else { return };
     // SAFETY: the context, no longer used: no reference of ours to its
     // swap chain is left.

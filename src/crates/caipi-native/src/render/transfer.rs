@@ -244,7 +244,7 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, done::DRAWS);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
@@ -336,7 +336,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_for(&list, done::COPIES);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -391,13 +391,46 @@ impl Recorder {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::COPIES, || "rows for the title's processor".into());
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_for(&list, done::COPIES);
+        let r = self.shared();
+        // (One given up since it was written: nobody reads it there.)
+        let all = written.iter().filter_map(|t| t.in_place.as_ref()).filter(|p| !p.given_up());
+        let mut load = r.lists.behind().and_then(|b| b.load(Load::needs(all.map(|p| p.rows.bytes))));
         for t in &written {
-            self.put_in_place(&list, t);
+            if let Some(p) = &t.in_place {
+                asked::rows([t.title.width, t.title.height.into(), t.title.format.into()], p.rows.bytes, p.rows.address);
+            }
+            if !load.as_mut().is_some_and(|load| self.carry_in_place(&list, t, load)) {
+                self.put_in_place(&list, t);
+            }
             self.tracker.after_visit(t, Range::whole(t));
+        }
+        if let (Some(load), Some(b)) = (load, r.lists.behind()) {
+            self.carry = b.full(load);
         }
         self.tracker.memory();
         self.worked = true;
+    }
+
+    /// One of those, by way of memory of the card's own. `false`: it does not go that way.
+    fn carry_in_place(&self, list: &List, t: &Tex, load: &mut Load) -> bool {
+        let r = self.shared();
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up() && matches!(p.show(&r.space), Ok(true))) else { return false };
+        let Rows { address, bytes, footprint } = p.rows;
+        let Some((buffer, at)) = r.space.place(address) else { return false };
+        let pitch = u64::from(footprint.RowPitch);
+        if pitch == 0 || r.space.room(address) < bytes {
+            return false;
+        }
+        // SAFETY: rows inside a live buffer over the title's memory, which was shown to the card.
+        let Some((memory, offset)) = (unsafe { load.put(&buffer, at, [bytes / pitch, pitch, p.each]) }) else { return false };
+        let to = Spot { resource: memory, rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, Footprint: footprint }), part: 0 };
+        let from = Spot { resource: t.resource.clone(), rows: None, part: 0 };
+        // SAFETY: a texture at home, rows inside a buffer of ours.
+        unsafe { list.CopyTextureRegion(&to.api(), [0; 3], &from.api(), None) };
+        r.textures.counts.rows.fetch_add(1, Relaxed);
+        r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
+        true
     }
 
     /// One of those, in a list that has it at home.
@@ -507,7 +540,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             let list = self.list();
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, done::COPIES);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
@@ -735,7 +768,7 @@ impl Recorder {
         if unit(format) == bytes { Ok(()) } else { Err(format!("rows of format {format} for texels of {bytes} bytes")) }
     }
 
-    /// Brings the parts of our textures home for a copy; the list to record it in.
+    /// Brings the parts of our textures home for a copy; the list to record it in (and nothing but copies until [`Self::leave`]).
     fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> List {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
@@ -743,7 +776,7 @@ impl Recorder {
             }
         }
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_for(&list, done::COPIES);
         list
     }
 

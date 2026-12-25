@@ -18,6 +18,11 @@ impl ByTurns {
         ByTurns { all: if all.is_empty() { vec![1] } else { all }, now: AtomicUsize::new(0) }
     }
 
+    /// Whether it changes at all.
+    pub(crate) fn takes_turns(&self) -> bool {
+        self.all.iter().any(|n| *n != self.all[0])
+    }
+
     pub(crate) fn on(&self) -> bool {
         self.number() != 0
     }
@@ -51,6 +56,7 @@ mod tests {
         let (on, off) = ((true, "on"), (false, "off"));
         assert_eq!([None, Some(""), Some("1"), Some("x")].map(of), [[on; 3]; 4]);
         assert_eq!([Some("0"), Some("0, 1"), Some("1,0,0")].map(of), [[off; 3], [off, on, off], [on, off, off]]);
+        assert_eq!([None, Some("0"), Some("1,1"), Some("1,0")].map(|says| ByTurns::says(says).takes_turns()), [false, false, false, true]);
         let three = ByTurns::says(Some("2,0,1"));
         assert_eq!([0; 4].map(|_| (three.number(), three.next_number())), [(2, 2), (0, 0), (1, 1), (2, 2)]);
     }

@@ -245,8 +245,15 @@ fn runs_of_slots() {
 #[test]
 fn budgets_shrink_with_the_target() {
     let mb = |n: u64| n << 20;
-    assert_eq!(lowered(mb(1000), mb(2500), mb(5000)), mb(500));
-    assert_eq!(lowered(mb(1), mb(1), mb(3)), 0x5_0000);
+    assert_eq!(lowered(mb(1000), mb(2500), mb(5000), 0), mb(500));
+    assert_eq!(lowered(mb(1), mb(1), mb(3), 0), 0x5_0000);
+    // The larger console's, on a card of 8 GB: nothing goes below what the smaller one has, and what is the same on both stays.
+    let larger = mib([1855, 246, 200, 80, 100, 64, 8, 64, 1, 0]);
+    let all = |least: &[u64; KINDS], target| std::array::from_fn(|i| lowered(larger[i], mb(target), mb(6236), least[i]) >> 20);
+    assert_eq!(all(&SMALLER_CONSOLE, 3031), [1029, 119, 100, 80, 100, 31, 8, 31, 1, 0]);
+    assert_eq!(all(&SAME_FOR_ALL, 1985), [590, 78, 63, 80, 100, 20, 8, 20, 1, 0]);
+    // And nothing is raised.
+    assert_eq!(lowered(mb(50), mb(1), mb(2), mb(80)), mb(50));
 }
 
 /// Lists of all kinds come and go in any order: nobody has what somebody else has, and in the end nothing is in use.

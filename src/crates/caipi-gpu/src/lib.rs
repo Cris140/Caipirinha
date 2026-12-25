@@ -83,6 +83,8 @@ pub mod fsr;
 /// Intel XeSS super resolution, a fourth upscaler (`CAIPI_UPSCALER=xess`; off unless chosen).
 pub mod xess;
 mod xefg;
+mod vrr;
+mod awake;
 /// NVIDIA Reflex 2 Frame Warp at the present (`CAIPI_FRAME_WARP`; off by default).
 pub mod framewarp;
 mod fsrfg;

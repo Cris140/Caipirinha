@@ -137,13 +137,22 @@ struct Far {
     /// The same by what they cost ([`Pipelines::work`]): half of them take the driver a few seconds, and one alone may take it fifteen.
     work: u32,
     done: u32,
+    /// So many of them the game cannot do without: they come first ([`all`]).
+    least: u32,
+}
+
+impl Far {
+    /// Whether the game can begin if nobody wants to wait any more.
+    fn enough(&self) -> bool {
+        self.missing > 0 && self.made >= self.least
+    }
 }
 
 /// (Noughts at first.)
 #[repr(C)]
 struct Sheet {
     /// [`Far`], in its order.
-    far: [AtomicU32; 5],
+    far: [AtomicU32; 6],
     /// The game wants to begin now.
     stop: AtomicU32,
     /// Everything is kept that can be.
@@ -155,13 +164,13 @@ struct Sheet {
 
 impl Sheet {
     fn is(&self, far: Far) {
-        let Far { looked, missing, made, work, done } = far;
-        self.far.iter().zip([looked, missing, made, work, done]).for_each(|(to, n)| to.store(n, Release));
+        let Far { looked, missing, made, work, done, least } = far;
+        self.far.iter().zip([looked, missing, made, work, done, least]).for_each(|(to, n)| to.store(n, Release));
     }
 
     fn far(&self) -> Far {
-        let [looked, missing, made, work, done] = std::array::from_fn(|i| self.far[i].load(Acquire));
-        Far { looked, missing, made, work, done }
+        let [looked, missing, made, work, done, least] = std::array::from_fn(|i| self.far[i].load(Acquire));
+        Far { looked, missing, made, work, done, least }
     }
 
     /// (As many of them as there is room for.)
@@ -291,7 +300,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     // SAFETY: a plain query.
     other.env(COMPILES, "1").env(FOR, handed_on(unsafe { device.GetAdapterLuid() }, places));
     let came = by_another(other, &mut look);
-    let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
@@ -313,7 +322,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
 }
 
-/// Whoever waits for pipelines does not want to any more: the game begins as soon as the other process has ended what it is at.
+/// Whoever waits for pipelines does not want to any more: the game begins as soon as those are there that it is known to draw with, and the other
+/// process has ended what it is at.
 static PLAY: AtomicBool = AtomicBool::new(false);
 pub fn play_now() {
     PLAY.store(true, Relaxed);
@@ -323,7 +333,7 @@ pub fn play_now() {
 /// the game: [`Programs::keep`](super::programs::Programs::keep).)
 fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
-    std::iter::once(places.programs.clone()).chain(known(places).into_iter().filter(|list| *list != own)).chain(super::slim::beside(&places.programs)).collect()
+    std::iter::once(places.programs.clone()).chain(known(places).into_iter().filter(|list| *list != own)).chain(super::slim::beside(&places.programs)).chain(super::slim::narrow_beside(&places.programs)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -353,9 +363,11 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         if far != last {
             (heard, last) = (Instant::now(), far);
         }
-        if !look(far) && stopped.is_none() {
+        if !look(far) {
             sheet.stop.store(1, Release);
-            stopped = Some(Instant::now());
+            if stopped.is_none() && far.enough() {
+                stopped = Some(Instant::now());
+            }
         }
         // (Later on one pipeline alone may take a slow processor longer than that, and those outside hear so.)
         let hangs = far.missing == 0 && heard.elapsed() > SILENT;
@@ -453,10 +465,10 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does.
 fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
+    let (compiled, _, drawn) = kept(device, graphics, places);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("CAIPI_PC_RENDER_SWAP").map(Into::into)).with_slim(super::slim::beside(&places.programs));
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("CAIPI_PC_RENDER_SWAP").map(Into::into)).with_slim(super::slim::beside(&places.programs)).with_narrow(super::slim::narrow_beside(&places.programs));
     pack.read_ahead();
     let pipelines = Pipelines::with(device, Arc::new(pack), 0, Some(compiled))?.finishing(finished);
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
@@ -495,8 +507,9 @@ fn work(pipelines: Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
 }
 
 /// Compiles every pipeline the engine is known to create (`lists`: [`created`]; one that is not there is passed over) that is not kept on disk yet.
-/// It can be broken off at any time: what is written stays. `look` gets how far it is, again and again, and says whether to go on. What came of it, in
-/// words, and whether it came to its end.
+/// It can be broken off: what is written stays. `look` gets how far it is, again and again, and says whether to go on; but what the game is known to
+/// draw with (`drawn`) is compiled in any case. The game would stand still for each of those that is not there, and in its first minute that is hundreds
+/// of them, half a second each. What came of it, in words, and whether it came to its end.
 fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, look: &dyn Fn(Far) -> bool) -> Result<(String, bool), String> {
     let mut listed = Vec::new();
     for list in lists.iter().filter(|l| l.exists()) {
@@ -510,7 +523,11 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     }
     let wanted = in_order(listed, drawn);
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
-    let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
+    // (What is missing is found out in any case.)
+    let mut looks = |n: usize| {
+        look(Far { looked: n as u32, ..Far::default() });
+        true
+    };
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
         Ok(Missing::Nothing) => {}
         Ok(what) => lock(&missing).push((i, what)),
@@ -521,6 +538,7 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     let there = wanted.len() - missing.len() - lock(&failed).len();
     let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
+    let least = turn.iter().take_while(|(i, _)| wanted[*i].0 == 0).count();
     let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
@@ -542,8 +560,8 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
             last = Instant::now();
             tracing::info!("PC renderer: compiling before play: {}", said(made));
         }
-        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed) };
-        look(far) && pipelines.not_kept() < LOST
+        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), least: least as u32 };
+        (look(far) || !far.enough()) && pipelines.not_kept() < LOST
     };
     let whole = looked
         && each(turn.len(), threads, &mut looks, &|k| {

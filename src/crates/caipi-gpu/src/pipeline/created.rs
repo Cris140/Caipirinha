@@ -1170,6 +1170,36 @@ mod retry_tests;
 mod tests {
     use super::*;
 
+    /// A tool: of the list in the folder `DRAWN_FROM`, the records of the pipelines something was drawn with, and behind them (in a file of
+    /// their own) those drawn with a quad mask. For the list the native renderer ships with.
+    #[test]
+    #[ignore = "a tool: DRAWN_FROM, DRAWN_TO"]
+    fn the_records_of_what_was_drawn_with() {
+        let (from, to) = (std::env::var("DRAWN_FROM").unwrap(), std::env::var("DRAWN_TO").unwrap());
+        let from = Path::new(&from);
+        let drawn = drawn_index(&std::fs::read(from.join(DRAWN_FILE)).unwrap()).0;
+        let quads = read_key_file(from, QUADS_FILE);
+        let bytes = std::fs::read(from.join(FILE)).unwrap();
+        let (mut at, mut states) = (Reader(&bytes[TAG.len()..]), GraphicsStates::default());
+        let (mut plain, mut quad, mut all, mut taken) = (TAG.to_vec(), TAG.to_vec(), 0, [0; 2]);
+        while let Some(body) = at.u32().and_then(|n| at.bytes(n as usize)) {
+            let Some(l) = listed(body) else { break };
+            all += 1;
+            let key = l.key_cached(&mut states);
+            for (n, (keys, out)) in [(&drawn, &mut plain), (&quads, &mut quad)].into_iter().enumerate() {
+                if keys.contains(&key) {
+                    out.extend((body.len() as u32).to_le_bytes());
+                    out.extend(body);
+                    taken[n] += 1;
+                }
+            }
+        }
+        println!("{all} created; {} drawn with, {} of them found; {} with a quad mask, {} found", drawn.len(), taken[0], quads.len(), taken[1]);
+        std::fs::write(Path::new(&to).join("drawn-records.bin"), plain).unwrap();
+        std::fs::write(Path::new(&to).join("quad-records.bin"), quad).unwrap();
+        assert!(taken[0] > 0);
+    }
+
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
         let recipe = [0, 0];

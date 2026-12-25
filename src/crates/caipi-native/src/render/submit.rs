@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
+use super::behind::{Behind, Carry};
 use super::clock;
 use super::files::word;
 use super::labels;
@@ -36,6 +37,7 @@ use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
+const FENCES: usize = QUEUES + 1;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -57,6 +59,8 @@ pub(crate) enum Order {
     Write { address: u64, value: u64 },
     /// The same for a word nobody waits for: it may be late.
     Note { address: u64, value: u32 },
+    /// Rows for the title's processor, which another queue carries when the batch is through. The engine is told of the batch when they are there.
+    Carry(Carry),
 }
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
@@ -159,6 +163,7 @@ struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
+    carries: Vec<Carry>,
     signalled: u64,
 }
 
@@ -170,6 +175,8 @@ struct Landing {
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
+    /// And what [`Behind::done`] has to say besides.
+    carried: u64,
 }
 
 /// One of the card's queues.
@@ -213,6 +220,7 @@ pub(crate) struct Submission {
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
+    pub(crate) behind: Behind,
     signals: Signals,
     pub(crate) counts: Counts,
 }
@@ -232,6 +240,7 @@ impl Submission {
         };
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            behind: Behind::new(device, Behind::asked())?,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -283,6 +292,7 @@ impl Submission {
                     self.signals.write(&card.queue, address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
+                Order::Carry(carry) => g.carries.push(carry),
             }
         }
     }
@@ -317,11 +327,17 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let (ran, notes, carries) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.carries));
+        // (Written down first: the thread that follows the queues may be told of the signal at once.)
+        let carried = carries.iter().map(|c| c.number).max().unwrap_or(0);
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, carried });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
+        if !carries.is_empty() {
+            let _ = self.mapper.before(self.behind.queue());
+            carries.into_iter().for_each(|c| self.behind.go(c, &card.done, n));
+        }
     }
 
     /// The engine's processor wrote a word that a queue may wait for.
@@ -330,17 +346,23 @@ impl Submission {
         self.signals.told(address, value);
     }
 
+    /// The fences that say how far the queues are: the engine's five, and the one for rows.
+    fn fences(&self) -> [&ID3D12Fence; FENCES] {
+        std::array::from_fn(|i| self.cards.get(i).map_or(self.behind.done(), |card| &card.done))
+    }
+
     /// Does what waited for the card, as far as it has come. How far that is.
-    pub(crate) fn land(&self) -> [u64; QUEUES] {
+    pub(crate) fn land(&self) -> [u64; FENCES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
-        let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
+        let done = self.fences().map(|f| unsafe { f.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
+        let carried = done[QUEUES];
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || l.carried > carried) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
@@ -368,7 +390,7 @@ impl Submission {
     pub(crate) fn work(&self) {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let fences = self.fences().map(|f| Some(f.clone()));
         let mut gone = false;
         loop {
             let done = self.land();
@@ -385,7 +407,7 @@ impl Submission {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    FENCES as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
@@ -466,8 +488,10 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) = order {
-                self.lost(open, &self.counts.stale);
+            match order {
+                Order::Run(open) => self.lost(open, &self.counts.stale),
+                Order::Carry(carry) => self.behind.lost(carry),
+                Order::Wait { .. } | Order::Write { .. } | Order::Note { .. } => {}
             }
         }
     }
@@ -550,6 +574,18 @@ impl Lists for Submission {
 
     fn waste(&self, open: Open) {
         self.give_back(open.number);
+    }
+
+    fn behind(&self) -> Option<&Behind> {
+        Some(&self.behind)
+    }
+
+    fn after(&self, carry: Carry, token: usize) {
+        // SAFETY: as above. (Should there be none, the rows of that frame are not carried: its list does not run either.)
+        match unsafe { objects::List::at(token) } {
+            Some(list) => list.put(Order::Carry(carry)),
+            None => self.behind.lost(carry),
+        }
     }
 
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {

@@ -1142,7 +1142,7 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, or all the time ([`feeds_always`]), or while the native renderer makes some (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -1165,7 +1165,8 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
+                        || feeds_always()
+                        || crate::native::makes_pipelines())
                 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`caipi_loader::watchdog_heartbeat`), an aligned

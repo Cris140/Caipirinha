@@ -985,6 +985,21 @@ pub(crate) fn xefg_ui_composition() -> bool {
     env_bool(&ON, "CAIPI_XEFG_UI_COMPOSITION", "XeSS frame generation: interface laid over the generated frames")
 }
 
+/// `CAIPI_PRESENT_FIT_DIRECT` (default on; `=0` off): with `CAIPI_PRESENT_FIT`, a
+/// picture larger than the monitor is no reason to keep the window from the
+/// screen itself (tearing off, and a borderless window one line short so that
+/// Windows composes it): its back buffers are the screen's size already.
+pub(crate) fn present_fit_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CAIPI_PRESENT_FIT_DIRECT", "a picture shrunk to the screen goes to it directly, not by way of the desktop's compositor")
+}
+
+/// `CAIPI_COMPOSITOR_AWAKE` (default on; `=0` off): `crate::awake`.
+pub(crate) fn compositor_awake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CAIPI_COMPOSITOR_AWAKE", "the desktop's compositor is kept awake while the window shows pictures")
+}
+
 /// `CAIPI_XEFG_FRAME_TIME` (default on; `=0` off): XeSS frame generation
 /// (`crate::xefg`) is told the time between the title's presents
 /// (`frameRenderTime`, smoothed), which Intel's pacer on cards other than

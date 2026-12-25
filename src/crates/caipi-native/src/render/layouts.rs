@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::asked;
 use super::decode::Part;
 use super::fast::Map;
 use super::relay::List;
@@ -228,9 +229,19 @@ fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D
     }
 }
 
-/// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: List, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    if !memory && textures.is_empty() {
+/// What was recorded since the last barrier for all of memory. A barrier that says "whatever was done before" has the card run empty and write its
+/// caches back (some 5 microseconds a time, thousands of times a second); one that names what was done costs nothing where there is nothing to wait for.
+pub(crate) mod done {
+    pub(crate) const DRAWS: u8 = 1;
+    pub(crate) const DISPATCHES: u8 = 2;
+    pub(crate) const COPIES: u8 = 4;
+    /// Something else, or nobody says what.
+    pub(crate) const ANYTHING: u8 = 8;
+}
+
+/// One call's barriers: everything written by these ([`done`]) is seen, and these layouts change.
+fn put(list: List, memory: u8, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    if memory == 0 && textures.is_empty() {
         return false;
     }
     // SAFETY: the textures are in the tracker's states, and stay until the card is through.
@@ -239,15 +250,28 @@ fn put(list: List, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
 }
 
 /// One of the two is there.
-fn put_in(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) {
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTURE_BARRIER]) {
+    let after = |before, wrote| D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessBefore: wrote,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
+    let (all, n) = if memory & done::ANYTHING != 0 {
+        ([after(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON); 2], 1)
+    } else {
+        // (What only read is waited for too: that is the first half. The second says whose caches matter. Targets and depth change their layouts.)
+        let draws = if memory & done::DRAWS != 0 { D3D12_BARRIER_SYNC_DRAW.0 } else { 0 };
+        let dispatches = if memory & done::DISPATCHES != 0 { D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 } else { 0 };
+        let shaders = after(D3D12_BARRIER_SYNC(draws | dispatches), D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        let copies = after(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+        match (memory & (done::DRAWS | done::DISPATCHES) != 0, memory & done::COPIES != 0) {
+            (true, both) => ([shaders, copies], 1 + u32::from(both)),
+            (false, _) => ([copies; 2], 1),
+        }
+    };
     let groups = [
-        D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all } },
+        D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: n, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() } },
         D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: textures.len() as u32,
@@ -255,7 +279,7 @@ fn put_in(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEX
         },
     ];
     // SAFETY: the arrays live for the call.
-    unsafe { list.Barrier(&groups[usize::from(!memory)..1 + usize::from(!textures.is_empty())]) };
+    unsafe { list.Barrier(&groups[usize::from(memory == 0)..1 + usize::from(!textures.is_empty())]) };
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -324,6 +348,12 @@ pub(crate) struct Tracker {
     pending: Pending,
     /// What was written before must be seen by what comes.
     memory: bool,
+    /// Who said so ([`asked`]), and how often something could have been put into the list since the last barrier went in.
+    why: u8,
+    since: u32,
+    /// What was recorded since the last barrier for all of memory ([`done`]), and whether only that is waited for (`CAIPI_PC_WAITS`).
+    done: u8,
+    pub(crate) narrow: bool,
     pub(crate) counts: Counts,
 }
 
@@ -383,7 +413,12 @@ impl Tracker {
 
     /// What was written before is seen by what comes.
     pub(crate) fn memory(&mut self) {
+        self.memory_for(asked::OWN);
+    }
+
+    pub(crate) fn memory_for(&mut self, why: u8) {
         self.memory = true;
+        self.why |= why;
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -458,7 +493,11 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.memory = true;
+        self.memory_for(asked::ENTER);
+        self.since = 0;
+        // (Every list ends with a barrier for what was done in it: [`Self::leave`]. Behind that one there are at most copies: rows for the title's
+        // processor.)
+        self.done = done::COPIES;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
@@ -475,7 +514,7 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        self.memory_for(asked::LEAVE);
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
             Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
@@ -487,6 +526,7 @@ impl Tracker {
     pub(crate) fn forget(&mut self) {
         self.pending = Pending::default();
         self.memory = false;
+        self.why = 0;
     }
 
     /// The textures that left home in this segment.
@@ -506,15 +546,32 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
-    /// Puts the barriers that wait into the list.
+    /// Puts the barriers that wait into the list. Anything may come next.
     pub(crate) fn emit(&mut self, list: impl Into<List>) {
-        if !self.pending.changes.is_empty() || self.memory {
-            self.emit_all(list.into());
-        }
+        self.emit_for(list, done::ANYTHING);
     }
 
-    fn emit_all(&mut self, list: List) {
+    /// The same, where nothing but `next` ([`done`]) is recorded until this is called again.
+    pub(crate) fn emit_for(&mut self, list: impl Into<List>, next: u8) {
+        if !self.pending.changes.is_empty() || self.memory {
+            self.emit_all(list.into(), next);
+        }
+        self.done |= next;
+        self.since += 1;
+    }
+
+    fn emit_all(&mut self, list: List, next: u8) {
+        let memory = match (self.memory, self.narrow) {
+            (false, _) => 0,
+            (true, false) => done::ANYTHING,
+            (true, true) => self.done,
+        };
         let mut changes = std::mem::take(&mut self.pending.changes);
+        if asked::on() {
+            let pairs = changes.iter().fold(0, |all, c| all | 1 << (c.from as u32 * 5 + c.to as u32));
+            asked::put(self.why, pairs, [self.done, next], self.since);
+        }
+        (self.why, self.since) = (0, 0);
         let mut starts = std::mem::take(&mut self.pending.before);
         starts.push(self.pending.batch);
         for (n, &from) in starts.iter().enumerate() {
@@ -542,11 +599,11 @@ impl Tracker {
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
+            self.counts.emitted += u64::from(put(list, if hands != 0 { done::ANYTHING } else if n == 0 { memory } else { 0 }, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, &after));
+                self.counts.emitted += u64::from(put(list, done::ANYTHING, &after));
             }
         }
         self.counts.textures += changes.len() as u64;
@@ -554,7 +611,9 @@ impl Tracker {
         changes.clear();
         starts.clear();
         (self.pending.changes, self.pending.before) = (changes, starts);
-        self.memory = false;
+        if std::mem::take(&mut self.memory) {
+            self.done = 0;
+        }
         self.pending.batch = 0;
     }
 }
@@ -584,6 +643,71 @@ mod tests {
         // Past the end: what there is of it.
         assert_eq!(Range::of_barrier([4, 9, 2, 9, 0, 9], &t), r([4, 1], [2, 1], [0, 1]));
         assert_eq!(r([1, 2], [1, 2], [0, 1]).each(5, 3).collect::<Vec<_>>(), [6, 7, 11, 12]);
+    }
+
+    /// Dispatches that each read all of what the one before wrote, some of it late. With a tracker that is told what was not done they do not wait.
+    #[test]
+    fn what_was_done_is_waited_for_and_nothing_else() {
+        let Some(gpu) = Gpu::get() else { return };
+        let d = &gpu.device;
+        let Some(code) = crate::render::pipelines::tests::compiled(
+            "cs_6_6",
+            "RWStructuredBuffer<uint> a : register(u0); RWStructuredBuffer<uint> b : register(u1); [numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) { \
+             uint i = t.x, v = a[(i * 40503 + 7) & 65535] + i, n = (i * 2654435761u >> 24) < 4 ? 3000 : 20; [loop] for (uint k = 0; k < n; k++) v = v * 1664525 + 1013904223; b[i] = v; }",
+        ) else {
+            return;
+        };
+        const BYTES: u64 = 65536 * 4;
+        let root = crate::render::barriers_cost::signature(d, 2);
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: a plain creation; the description is not used again.
+        let program: ID3D12PipelineState = unsafe {
+            let made = d.CreateComputePipelineState(&desc).expect("a program");
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            made
+        };
+        let both = [0; 2].map(|_| crate::render::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        let ran = |narrow, said: u8| {
+            both.iter().for_each(|b| gpu.write_buffer(b, 0, &vec![0; BYTES as usize]));
+            let mut t = Tracker { narrow, ..Default::default() };
+            t.enter();
+            gpu.run(|l| {
+                // SAFETY: buffers and a program that outlive the run.
+                unsafe {
+                    l.SetComputeRootSignature(&root);
+                    l.SetPipelineState(&program);
+                    for n in 0..25 {
+                        l.SetComputeRootUnorderedAccessView(0, both[n % 2].GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(1, both[1 - n % 2].GetGPUVirtualAddress());
+                        t.memory();
+                        t.emit_for(l, said);
+                        l.Dispatch(1024, 1, 1);
+                    }
+                }
+                t.leave();
+                t.emit_for(l, 0);
+                let before = t.counts.emitted;
+                t.memory();
+                t.emit_for(l, 0);
+                assert_eq!(t.counts.emitted - before, u64::from(!narrow), "nothing was done since");
+                t.emit(l);
+                t.memory();
+                t.emit(l);
+                assert_eq!(t.counts.emitted - before, 1 + u64::from(!narrow), "anything may have been");
+            });
+            gpu.read_buffer(&both[1], 0, BYTES)
+        };
+        let right = ran(false, done::ANYTHING);
+        for n in 0..6 {
+            assert!(ran(true, done::DISPATCHES) == right, "run {n}");
+        }
+        assert!(ran(true, done::ANYTHING) == right && ran(true, done::DISPATCHES | done::COPIES) == right);
+        assert!((0..6).any(|_| ran(true, done::COPIES) != right), "the test sees it when nobody waits");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// Goes through what a frame does to textures; the debug layer checks every barrier against the ones before it.

@@ -8,14 +8,15 @@ use super::testgpu::{Gpu, committed};
 
 const EACH: u32 = 400;
 
-fn signature(device: &ID3D12Device) -> ID3D12RootSignature {
+/// Buffers for shaders to write, by their addresses.
+pub(super) fn signature(device: &ID3D12Device, buffers: u32) -> ID3D12RootSignature {
     let p = |kind, register| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
-    let all = [p(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)];
-    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: all.as_ptr(), ..Default::default() };
+    let all: Vec<_> = (0..buffers).map(|n| p(D3D12_ROOT_PARAMETER_TYPE_UAV, n)).collect();
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: buffers, pParameters: all.as_ptr(), ..Default::default() };
     let mut blob: Option<ID3DBlob> = None;
     // SAFETY: the description lives for the call; the blob is read while it is held.
     unsafe {
@@ -114,7 +115,7 @@ fn what_barriers_cost() {
     ) else {
         return;
     };
-    let root = signature(d);
+    let root = signature(d, 1);
     // SAFETY: plain creations and lists of our own, run to their end; every barrier says what the texture is.
     unsafe {
         let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

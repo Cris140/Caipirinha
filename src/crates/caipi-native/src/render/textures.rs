@@ -89,6 +89,8 @@ impl Shape {
 /// or more later.)
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    /// How many bytes of a row are the texture's: there may be a gap behind them.
+    pub(crate) each: u64,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
 }
@@ -623,11 +625,11 @@ impl Textures {
         if address == 0 || super::files::is_handle(address) || super::files::word(address).is_none() {
             return None;
         }
-        let (mut at, mut rows) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0);
+        let (mut at, mut rows, mut each) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0, 0);
         // SAFETY: plain questions about a live texture.
-        unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
+        unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), Some(&mut each), None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET) })
+        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, each, stage: AtomicU8::new(InPlace::NOT_YET) })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address

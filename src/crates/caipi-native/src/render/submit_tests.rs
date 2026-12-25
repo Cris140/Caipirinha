@@ -1,3 +1,5 @@
+use super::super::behind::Load;
+use super::super::by_turns::ByTurns;
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
@@ -12,7 +14,9 @@ struct Bench {
 impl Bench {
     fn new() -> Option<Bench> {
         let gpu = Gpu::get()?;
-        let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+        let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.behind = Behind::new(&gpu.device, ByTurns::says(Some("1"))).unwrap();
+        let s = Arc::new(s);
         let places = own_buffer(&gpu.device, 1024).unwrap();
         Some(Bench { gpu, s, places })
     }
@@ -393,5 +397,66 @@ fn a_thread_follows_the_queues() {
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
+    b.quiet();
+}
+
+/// Rows go behind the batch, by another queue, and the engine is told of the batch when they are there. When all rooms are on their way there is none
+/// for one more, and one that is lost with its list holds nobody up for good.
+#[test]
+fn rows_go_behind_a_batch_which_is_through_when_they_are_there() {
+    let Some(b) = Bench::new() else { return };
+    let words = [AtomicU64::new(0)];
+    let at = words[0].as_ptr() as u64;
+    let title = own_buffer(&b.gpu.device, 4096).unwrap();
+    b.gpu.write_buffer(&title, 0, &[0xee; 4096]);
+    b.put(&[1, 2, 3, 4]);
+    let done = Arc::new(Word::default());
+    // Two rows of four bytes each, 256 bytes apart, to `to`; the numbers at `from` and behind it are what is in them.
+    let frame = |from: u64, to: u64| -> Option<Vec<Order>> {
+        let mut load = b.s.behind.load(Load::needs([512u64].into_iter()))?;
+        // SAFETY: rows inside buffers that live as long as the test.
+        let (memory, offset) = unsafe { load.put(&title, to, [2, 256, 4]) }.expect("there is room");
+        assert!(unsafe { load.put(&title, to, [1 << 20, 256, 256]) }.is_none(), "more than there is room for");
+        let o = b.s.open(false).unwrap();
+        // SAFETY: a fresh list of ours.
+        unsafe {
+            (0..2).for_each(|y| o.list.CopyBufferRegion(&memory, offset + 256 * y, &b.places, 4 * (from + y), 4));
+            o.list.Close().unwrap();
+        }
+        Some(vec![Order::Run(o), Order::Carry(b.s.behind.full(load).expect("a list"))])
+    };
+    let row = |at: u64| b.gpu.read_buffer(&title, at, 8);
+    b.s.go(0, frame(0, 0).unwrap());
+    b.s.signal(0, &done, 1);
+    b.until("the first", || done.now() == 1);
+    // SAFETY: a plain query.
+    assert_eq!(unsafe { b.s.behind.done().GetCompletedValue() }, 1);
+    assert_eq!((row(0), row(256), row(512)), (vec![1, 0, 0, 0, 0xee, 0xee, 0xee, 0xee], vec![2, 0, 0, 0, 0xee, 0xee, 0xee, 0xee], vec![0xee; 8]));
+    // The queue stands: as many are on their way as there are rooms, and no more.
+    b.s.go(0, vec![Order::Wait { address: at, value: 1 }]);
+    for i in 0..3 {
+        b.s.go(0, frame(i, 1024 * i).unwrap());
+        b.s.signal(0, &done, 2 + i);
+    }
+    assert!(frame(0, 0).is_none(), "all are in use");
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!(done.now(), 1, "through, and the queue has not begun");
+    b.s.told(at, 1);
+    b.until("the three", || done.now() == 4);
+    assert_eq!([0, 1024, 2048].map(|at| (row(at)[0], row(at + 256)[0])), [(1, 2), (2, 3), (3, 4)]);
+    // Lost, and those behind it go on.
+    for _ in 0..4 {
+        b.s.forgotten(frame(0, 0).into_iter().flatten().collect());
+    }
+    for value in 5..12 {
+        if let Some(orders) = frame(2, 3072) {
+            b.s.go(0, orders);
+        }
+        b.s.signal(0, &done, value);
+        b.until("behind a lost one", || done.now() == value);
+    }
+    assert_eq!((row(3072)[0], row(3072 + 256)[0]), (3, 4));
+    assert!(frame(0, 0).is_some(), "rooms are free again");
     b.quiet();
 }
