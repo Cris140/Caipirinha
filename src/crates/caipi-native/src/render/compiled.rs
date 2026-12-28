@@ -101,6 +101,7 @@ pub(super) fn card(device: &ID3D12Device) -> Result<[u8; HEAD], String> {
     }
     head[24..32].copy_from_slice(&driver.to_le_bytes());
     head[32..40].copy_from_slice(&runtime());
+    head[40] = u8::from(super::soft_rt::on());
     Ok(head)
 }
 

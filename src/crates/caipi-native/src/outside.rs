@@ -1,7 +1,7 @@
 //! What the renderer wants of the program around it, as plain functions: this crate knows nobody it calls.
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList7, ID3D12Resource};
 
 /// What the renderer needs of the program around it. Each function can be called on any of the engine's threads and of the renderer's.
 #[derive(Clone, Copy)]
@@ -23,6 +23,14 @@ pub struct Outside {
     pub targets: fn(colours: &[(usize, u32)], depth: (usize, u32)),
     /// The first 51 words of the camera's constants, as the program that has them is about to run.
     pub camera: fn(words: &[u32]),
+    /// Whether somebody wants [`Self::water`] after the water ray prepass. Asked at every graphics-queue dispatch (one atomic load).
+    pub wants_water: fn() -> bool,
+    /// Right after the water ray prepass: `surface` and `depth` are in `COMMON` layout on `list` and must be returned to `COMMON`.
+    pub water: fn(list: &ID3D12GraphicsCommandList7, surface: &ID3D12Resource, depth: &ID3D12Resource),
+    /// Whether DLSS Ray Reconstruction is active and fresh enough for raw shadow chains (`CAIPI_RAW_SHADOWS`).
+    pub raw_shadows_cleans: fn() -> bool,
+    /// Quad sample mask override from `pontilhado-teste.txt` (`0=normal`, `1=inteiro`, `2=metade`, `3=fixo`).
+    pub quad_mode: fn() -> u32,
     /// So many of the pipelines that have to be compiled before play are, and with them such a part of the work (0 to 1: the largest come first). Called
     /// again and again until that is over.
     pub preparing: fn(done: usize, total: usize, part: f64),
@@ -56,6 +64,10 @@ impl Outside {
         wants_rays: || false,
         targets: |_, _| {},
         camera: |_| {},
+        wants_water: || false,
+        water: |_, _, _| {},
+        raw_shadows_cleans: || false,
+        quad_mode: || 0,
         preparing: |_, _, _| {},
         reads: |_, _| false,
         stream_budget: None,

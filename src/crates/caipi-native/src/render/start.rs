@@ -103,8 +103,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     prepare::before_play(&device, places);
+    super::retranslate::init();
+    super::raw_shadows::init();
     let (compiled, drawn, before) = kept(&device, graphics, places);
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("CAIPI_PC_RENDER_SWAP").map(Into::into)).with_slim(super::slim::beside(&places.programs)).with_narrow(super::slim::narrow_beside(&places.programs)));
+    let before: Vec<_> = before
+        .into_iter()
+        .filter(|(p, _)| !p.compute.is_some_and(|h| super::retranslate::wants_or_soft_rt(&pack, h)))
+        .collect();
     let most = std::env::var("CAIPI_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
     let space = Arc::new(Space::new(&device)?);
@@ -117,6 +123,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let wait = if std::env::var("CAIPI_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
     super::clock::start(&device);
+    super::vrs::init(&device);
     {
         let space = space.clone();
         super::crash::ask(Box::new(move |va| space.what_is(va)));

@@ -19404,7 +19404,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
         let title = custom_window_title()
             .map(|w| PCWSTR(w.as_ptr()))
-            .unwrap_or(w!("caipi"));
+            .unwrap_or(w!("Caipirinha"));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,

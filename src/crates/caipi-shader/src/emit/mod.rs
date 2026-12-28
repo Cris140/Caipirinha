@@ -926,9 +926,11 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut native = translated_program(&c)?;
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // Host ray queries in place of listed structure walks ([`sites`]); skipped in Soft RT
+    // mode (GPUs without DXR 1.1) so BVH walks stay in software.
+    if !crate::soft_rt()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),

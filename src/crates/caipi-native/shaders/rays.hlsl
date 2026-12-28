@@ -143,12 +143,10 @@ void positions(uint3 id : SV_DispatchThreadID) {
         if (geometry == 0) to.Store(place, geometries);
         if (geometry + 1 == geometries) to.Store(place + 4 + 4 * geometries, all_triangles);
     }
-    if (id.x >= here) return;
-    uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
-    for (uint c = 0; c < 3; ++c) {
-        float4 p = float4(corner(number(3 * id.x + c)), 1);
-        to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
-    }
+    if (id.x >= 3 * here) return;
+    uint at = place + 4 * (geometries + 2) + 36 * first + 12 * id.x;
+    float4 p = float4(corner(number(id.x)), 1);
+    to.Store3(at, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
 }
 
 // What the list of places says of memory without a structure, and of one whose triangles are not kept.
@@ -159,7 +157,43 @@ cbuffer Finding : register(b0) {
     uint many, descriptions, answers;
     // Where the structures' memory begins, and how many entries `others` has.
     uint low, high, entries;
+    // Camera eye in this TLAS's space, cull radius/distance ratio (0 = off, < 0 = reuse prior answers), max tris to inspect, pool size in bytes.
+    float eye_x, eye_y, eye_z, ratio;
+    uint most_tris, pool_len;
 };
+
+bool small_far(uint copy, uint4 d0, uint4 d1, uint4 d2) {
+    if (copy >= pool_len) return false;
+    uint room = pool_len - copy;
+    if (room < 8u) return false;
+    uint g = to.Load(copy);
+    if (g == 0u || g > 64u) return false;
+    uint head = 4u * (g + 2u);
+    if (room < head) return false;
+    uint tris = to.Load(copy + 4u * (g + 1u));
+    if (tris == 0u || tris > most_tris) return false;
+    if (room - head < 36u * tris) return false;
+    float3 lo = float3(3.0e38, 3.0e38, 3.0e38);
+    float3 hi = -lo;
+    uint at = copy + head;
+    [loop]
+    for (uint v = 0u; v < 3u * tris; v++) {
+        float3 p = asfloat(to.Load3(at + 12u * v));
+        if (!all(isfinite(p))) return false;
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    float4 r0 = asfloat(d0), r1 = asfloat(d1), r2 = asfloat(d2);
+    float3 c = 0.5 * (lo + hi);
+    float3 w = float3(dot(r0.xyz, c) + r0.w, dot(r1.xyz, c) + r1.w, dot(r2.xyz, c) + r2.w);
+    float s0 = length(float3(r0.x, r1.x, r2.x));
+    float s1 = length(float3(r0.y, r1.y, r2.y));
+    float s2 = length(float3(r0.z, r1.z, r2.z));
+    float radius = 0.5 * length(hi - lo) * max(s0, max(s1, s2));
+    float dist = length(w - float3(eye_x, eye_y, eye_z));
+    if (!isfinite(radius) || !isfinite(dist)) return false;
+    return radius < ratio * dist;
+}
 
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
@@ -176,7 +210,19 @@ void instances(uint3 id : SV_DispatchThreadID) {
     uint n = (a.x - low) / 256;
     bool ours = a.y - high == (a.x < low ? 1 : 0) && n < entries && (a.x & 255) == 0;
     uint place = ours ? others.Load(4 * n) : NOBODY;
-    if (place == NOBODY || !finite) d[3].zw = 0;
+    if (place == NOBODY || !finite) {
+        d[3].zw = 0;
+    } else if (ratio < 0.0 && answers != NOBODY) {
+        if (place != UNKEPT && to.Load(answers + 4 * id.x) == NOBODY) {
+            d[3].x &= 0x00ffffffu;
+            d[3].zw = 0;
+            place = NOBODY;
+        }
+    } else if (ratio > 0.0 && place != UNKEPT && small_far(place, d[0], d[1], d[2])) {
+        d[3].x &= 0x00ffffffu;
+        d[3].zw = 0;
+        place = NOBODY;
+    }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }

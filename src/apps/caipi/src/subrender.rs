@@ -45,13 +45,16 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use caipi_game::subrender::{Act, By, Fill, Subrender, Table};
 use caipi_gpu::pack::{Did, Own, Part, did};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+
+pub(crate) static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
+static ASYNC_SEAM_BASE: AtomicUsize = AtomicUsize::new(0);
 
 struct Live {
     table: &'static Subrender,
@@ -63,6 +66,38 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// Returns the relocated address of a table moved by `caipi_loader::move_data`, if any.
+pub(crate) fn moved_table_addr(rva: usize) -> Option<usize> {
+    let live = LIVE.get()?;
+    let idx = live.table.tables.iter().position(|t| t.rva == rva)?;
+    live.homes.get(idx).copied()
+}
+
+/// Whether `P11` split is enabled (not used in this build).
+pub(crate) fn p11_split_enabled() -> bool {
+    false
+}
+
+/// Checks whether a queued phase task has no unsatisfied dependency semaphore.
+pub(crate) fn is_task_ready_for_lend(task: usize, base: usize) -> bool {
+    if task == 0 || base == 0 {
+        return false;
+    }
+    // SAFETY: caller holds `queue_mutex`; `task` is a live ring entry.
+    unsafe {
+        let phase = (task as *const usize).read();
+        if phase == 0 {
+            return true;
+        }
+        let dep_sem = (phase as *const usize).read();
+        if dep_sem == 0 {
+            true
+        } else {
+            (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) < 0
+        }
+    }
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -571,7 +606,14 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     }
     // The frame's plan of the passes at half rate (`caipi_hle::halfrate`; off, one load).
     caipi_hle::halfrate::frame();
+    let lend_base = LIVE.get().map_or(base, |l| l.base);
+    if crate::async_lend::needs_arm_fast() && lend_base != 0 {
+        crate::async_lend::ensure_armed_at_scheduler(lend_base);
+    }
     let result = original(list, b, c, d);
+    if crate::async_lend::needs_arm_fast() && lend_base != 0 {
+        crate::async_lend::ensure_armed_at_scheduler(lend_base);
+    }
     if phase_log {
         caipi_core::phase::frame_end(thread_cycles());
     }
@@ -2509,6 +2551,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            LPT_THREADS.store(threads as u32, Ordering::Release);
             install_lpt_scheduler(s, base);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
@@ -2516,6 +2559,124 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
+}
+
+/// Wave-lock seam (`0x43C3B41`) used when native renderer owns scheduling and `async_lend` is active.
+extern "system" fn async_lend_wave_lock(mutex: usize) -> usize {
+    let base = ASYNC_SEAM_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x4E9B640` is the subrender queue mutex lock function.
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let res = lock_fn(mutex);
+    if crate::async_lend::is_armed_fast() && base != 0 {
+        // SAFETY: we exclusively hold `queue_mutex` at the start of the flush loop.
+        unsafe {
+            let ring = (base + 0x9C3_BA30) as *const usize;
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+            if count > 0 && count <= 128 {
+                let bounded = (0..count).take_while(|&j| ring.add((read_idx + 1 + j) & 127).read() != 0).count();
+                crate::async_lend::record_wave_order(base, read_idx, bounded);
+            }
+        }
+    }
+    res
+}
+
+/// Worker pop callback registered into `caipi_native::set_pop_hook` (`0x43C42AC`).
+/// Returns `true` if `async_lend` replaced the ring head or temporarily unlocked `queue_mutex`.
+fn async_lend_on_pop(mutex: usize) -> bool {
+    let base = ASYNC_SEAM_BASE.load(Ordering::Relaxed);
+    if base == 0 || !crate::async_lend::is_armed_fast() {
+        return false;
+    }
+    !matches!(
+        crate::async_lend::ensure_loan_for_head_pop(base, mutex),
+        crate::async_lend::PopOutcome::KeptHead
+    )
+}
+
+/// Worker task-exec seam (`0x43C430F -> call 0x43C4370`) for native renderer + `async_lend`.
+extern "system" fn async_lend_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    let base = ASYNC_SEAM_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x43C4370` is `subrender_exec_task`.
+    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
+    if !crate::async_lend::is_active_for_exec_fast() {
+        if crate::async_lend::active()
+            && let Some(stale) = crate::async_lend::take_tls_loan()
+        {
+            crate::async_lend::rollback_loan_for_requeue(stale);
+        }
+        return exec(task, gctx, async_ctx);
+    }
+    struct LoanDropGuard(Option<crate::async_lend::ActiveLoan>);
+    impl Drop for LoanDropGuard {
+        fn drop(&mut self) {
+            if let Some(loan) = self.0.take() {
+                crate::async_lend::release_loan(loan);
+            }
+        }
+    }
+    struct ScopedTaskGuard(Option<crate::async_lend::ScopedTaskToken>);
+    impl Drop for ScopedTaskGuard {
+        fn drop(&mut self) {
+            if let Some(tok) = self.0.take() {
+                let _ = crate::async_lend::finish_scoped_task(tok);
+            }
+        }
+    }
+    let is_scoped = crate::async_lend::is_scoped_task(base, task);
+    let mut loaned = match crate::async_lend::take_tls_loan() {
+        Some(l) if !is_scoped && l.task == task => Some(l),
+        Some(stale) => {
+            crate::async_lend::rollback_loan_for_requeue(stale);
+            if is_scoped { None } else { crate::async_lend::reserve_loan_for_exec(base, task) }
+        }
+        None if is_scoped => None,
+        None => crate::async_lend::reserve_loan_for_exec(base, task),
+    };
+    if let Some(ref mut loan) = loaned {
+        crate::async_lend::bind_loan_partners(loan, gctx);
+    }
+    let effective_async = loaned.map_or(async_ctx, |l| l.async_ctx);
+    let _loan_guard = LoanDropGuard(loaned);
+    let mut scoped_guard = if is_scoped {
+        ScopedTaskGuard(crate::async_lend::begin_scoped_task(base, task, gctx))
+    } else {
+        ScopedTaskGuard(None)
+    };
+    crate::async_lend::guard_producer_has_loan(base, task, effective_async);
+    let lend_gen = crate::async_order_ring::current_generation();
+    let lend_ow = if task != 0 { crate::async_lend::read_task_order_word(task) } else { None };
+    let r = exec(task, gctx, effective_async);
+    let scope_ran = scoped_guard.0.take().is_some_and(crate::async_lend::finish_scoped_task);
+    drop(_loan_guard);
+    crate::async_lend::on_task_done(base, lend_gen, lend_ow, effective_async != 0 || scope_ran);
+    r
+}
+
+/// Installs the 3 scheduler seams (`0x43C3B41`, `0x43C430F`, and `caipi_native` pop/status hooks)
+/// required by `async_lend` when running with the native renderer.
+///
+/// # Safety
+/// Must be called after `async_lend::install` and `native::install`, before any title thread starts.
+pub(crate) unsafe fn install_async_lend_seams(base: usize, native: bool) -> Result<(), String> {
+    if !native {
+        return Ok(());
+    }
+    ASYNC_SEAM_BASE.store(base, Ordering::Release);
+    const LOCK_OLD: [u8; 5] = [0xE8, 0xFA, 0x7A, 0xAD, 0x00];
+    const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
+    // SAFETY: exact verified call sites in `run_phases` (`0x43C3B41`) and worker loop (`0x43C430F`).
+    unsafe {
+        caipi_loader::call_site(base + WAVE_LOCK_SITE, &LOCK_OLD, async_lend_wave_lock as *const () as usize)
+            .map_err(|e| format!("async_lend wave lock at +{WAVE_LOCK_SITE:#x}: {e}"))?;
+        caipi_loader::call_site(base + 0x43C_430F, &EXEC_OLD, async_lend_exec_task as *const () as usize)
+            .map_err(|e| format!("async_lend exec hook at +0x43c430f: {e}"))?;
+    }
+    caipi_native::set_pop_hook(async_lend_on_pop);
+    caipi_native::set_status_hook(crate::async_lend::status_line);
+    tracing::info!("async_lend: native scheduler seams installed (0x43c3b41, 0x43c430f, order::pop_hook)");
+    Ok(())
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps

@@ -355,6 +355,42 @@ pub fn camera(words: &[u32]) {
     }
 }
 
+/// Whether DLSS Ray Reconstruction is currently active and fresh enough for raw shadow chains
+/// (`CAIPI_RAW_SHADOWS`).
+#[inline]
+pub fn raw_shadows_cleans() -> bool {
+    crate::raw_shadows::cleans()
+}
+
+/// Quad sample mask override from `pontilhado-teste.txt` (`0=normal`, `1=inteiro`, `2=metade`, `3=fixo`).
+#[inline]
+pub fn quad_mode() -> u32 {
+    crate::dither::quad_mode()
+}
+
+/// Whether [`water`] is of any use now (`CAIPI_RR_WATER=1` with Ray Reconstruction ready). One atomic load.
+#[inline]
+pub fn keeps_water() -> bool {
+    crate::rr::keeps_water()
+}
+
+/// Right after the native renderer's water ray prepass: `surface` and `depth` are in `COMMON` layout on `list`
+/// (lent via `Recorder::aside`) and are returned to `COMMON` before this returns.
+pub fn water(list: &ID3D12GraphicsCommandList7, surface: &ID3D12Resource, depth: &ID3D12Resource) {
+    if !crate::rr::keeps_water() {
+        return;
+    }
+    #[allow(clippy::arc_with_non_send_sync, reason = "a D3D12 resource is free-threaded")]
+    let textures = vec![
+        Texture { object: 0, written: false, texture: Arc::new(surface.clone()) },
+        Texture { object: 0, written: false, texture: Arc::new(depth.clone()) },
+    ];
+    let (s, d) = (surface.clone(), depth.clone());
+    record(list, textures, move |host_list, _state| {
+        crate::rr::water::keep_resources(host_list, &s, &d);
+    });
+}
+
 // ---- Which frame it is ----
 
 /// The frames between the thread that records them and the one that submits and presents them, which is a frame or two behind.

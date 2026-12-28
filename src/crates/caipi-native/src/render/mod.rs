@@ -19,6 +19,7 @@
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList7, ID3D12Resource};
 
 mod ahead;
+pub(crate) mod ambient;
 pub(crate) mod asked;
 mod behind;
 mod beside;
@@ -28,6 +29,7 @@ pub(crate) mod by_turns;
 mod counted;
 mod cached;
 mod card;
+pub(crate) mod char_graph;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;
@@ -38,6 +40,7 @@ pub mod desc;
 mod device;
 pub mod formats;
 pub mod joined;
+pub(crate) mod multidraw;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
@@ -55,6 +58,7 @@ pub(crate) mod files;
 mod files_card;
 mod files_tiles;
 pub mod frames;
+pub(crate) mod halfrate;
 pub(crate) mod handles;
 mod hooks;
 pub(crate) mod kept;
@@ -74,7 +78,9 @@ mod sheet;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod programs;
+pub(crate) mod raw_shadows;
 pub(crate) mod rays;
+pub(crate) mod retranslate;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
@@ -86,6 +92,7 @@ mod samplers;
 mod sizes;
 pub(crate) mod slim;
 pub(crate) mod slow;
+pub(crate) mod soft_rt;
 pub(crate) mod space;
 mod start;
 mod stock;
@@ -97,6 +104,7 @@ mod tokens;
 mod trial;
 mod turns;
 pub(crate) mod views;
+pub(crate) mod vrs;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
@@ -165,4 +173,8 @@ pub(crate) fn card_room() -> u64 {
 /// Streamed memory goes back to its pool, and others get it: nothing of it may be seen any more.
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
+}
+
+pub(crate) fn set_status_hook(hook: fn() -> Option<String>) {
+    hooks::set_status_hook(hook);
 }

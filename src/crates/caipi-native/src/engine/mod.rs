@@ -10,11 +10,12 @@ use std::sync::atomic::AtomicUsize;
 
 use caipi_game::hooks::{Function, Hooks};
 
+pub(crate) mod char_graph;
 pub(crate) mod jobs;
 pub(crate) mod order;
 mod ranks;
 mod ring;
-mod textures;
+pub(crate) mod textures;
 
 /// Where the engine has its functions and data.
 fn places() -> Result<&'static Hooks, String> {
@@ -55,6 +56,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        char_graph::set_base(base);
         textures::install(base)?;
         jobs::install(base)?;
         order::install(base, hooks)?;

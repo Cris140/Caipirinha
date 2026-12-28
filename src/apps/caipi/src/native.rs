@@ -218,6 +218,9 @@ pub fn without(why: &anyhow::Error) -> Result<std::convert::Infallible> {
     if only_checks() {
         std::process::exit(NOT_HERE);
     }
+    // (This process stays until that one ends. With the decoded files still
+    // its own, that one had none of them and could keep none.)
+    dstorage::leave_cache();
     println!("native         the title is started without it (CAIPI_NATIVE_RENDER=0)");
     let mut again = std::process::Command::new(std::env::current_exe().context("where the program is")?);
     again.args(std::env::args_os().skip(1)).env("CAIPI_NATIVE_RENDER", "0");
@@ -248,6 +251,10 @@ pub fn install(hash: &str, base: usize, stream_budget: Option<u64>) -> Result<()
         wants_rays: caipi_gpu::native::wants_rays,
         targets: caipi_gpu::native::targets,
         camera: caipi_gpu::native::camera,
+        wants_water: caipi_gpu::native::keeps_water,
+        water: caipi_gpu::native::water,
+        raw_shadows_cleans: caipi_gpu::native::raw_shadows_cleans,
+        quad_mode: caipi_gpu::native::quad_mode,
         preparing,
         reads: caipi_gpu::native::reads,
         stream_budget,

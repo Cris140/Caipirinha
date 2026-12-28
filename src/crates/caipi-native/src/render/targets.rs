@@ -72,6 +72,8 @@ pub(crate) struct Target {
     /// The number of its texture.
     of: u32,
     pub(crate) at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// The D3D12 view description words (`D3D12_RENDER_TARGET_VIEW_DESC` / `D3D12_DEPTH_STENCIL_VIEW_DESC`).
+    pub(crate) words: [u32; 6],
     /// The part and layout for each plane it is bound with.
     pub(crate) bound: Vec<(Range, Layout)>,
 }
@@ -85,6 +87,16 @@ impl Target {
     /// The format the engine's view has.
     pub(crate) fn format(&self) -> u32 {
         self.shows.words.map(|w| w[0]).filter(|&f| f != 0).unwrap_or(self.shows.shape[8])
+    }
+
+    /// Whether this view addresses array slices (`Texture2DArray`).
+    pub(crate) fn is_array(&self, depth: bool) -> bool {
+        self.words[1] == if depth { 4 } else { 5 }
+    }
+
+    /// `[mip, first_slice, slice_count]` of the first plane bound by this view.
+    pub(crate) fn view_range(&self) -> [u32; 3] {
+        self.bound.first().map_or([0, 0, 1], |(r, _)| [r.mips[0], r.slices[0], r.slices[1]])
     }
 
     /// What it is bound as, with its texture.
@@ -137,17 +149,37 @@ impl Targets {
     /// Whether the targets of one draw may not find slots without going round. Then what was bound before is written over, which the driver must have
     /// read by then, and [`Self::round`] is next.
     pub(crate) fn room(&self) -> bool {
-        [&self.colour, &self.depth].iter().any(|heap| heap.next + 8 > heap.count)
+        [&self.colour, &self.depth].iter().any(|heap| heap.next + 16 > heap.count)
     }
 
     /// Begins at the first slots again where there is little room.
     pub(crate) fn round(&mut self) {
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
-            if heap.next + 8 > heap.count {
+            if heap.next + 16 > heap.count {
                 heap.next = 0;
                 known.clear();
             }
         }
+    }
+
+    /// Creates a one-shot view for a slice sub-range of an array target/depth view (for cut clears).
+    pub(crate) fn slice_view(&mut self, tex: &Tex, mut words: [u32; 6], depth: bool, slices: [u32; 2]) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let heap = if depth { &mut self.depth } else { &mut self.colour };
+        let slot = heap.next % heap.count;
+        heap.next = (heap.next + 1).min(heap.count);
+        let at = heap.at(slot);
+        if depth {
+            words[4] = slices[0];
+            words[5] = slices[1];
+            // SAFETY: valid array DSV words for a live texture in our heap slot.
+            unsafe { self.device.CreateDepthStencilView(&tex.resource, Some(&as_desc::<D3D12_DEPTH_STENCIL_VIEW_DESC, 6>(&words)), at) };
+        } else {
+            words[3] = slices[0];
+            words[4] = slices[1];
+            // SAFETY: valid array RTV words for a live texture in our heap slot.
+            unsafe { self.device.CreateRenderTargetView(&tex.resource, Some(&as_desc::<D3D12_RENDER_TARGET_VIEW_DESC, 6>(&words)), at) };
+        }
+        at
     }
 
     /// The texture of the engine's target view object `view`, and our view of it.
@@ -185,7 +217,7 @@ impl Targets {
             } else {
                 vec![(Range::of_part(&part, part.plane), Layout::Target)]
             };
-            known.insert(handle, Target { shows, of: tex.id, at, bound });
+            known.insert(handle, Target { shows, of: tex.id, at, words, bound });
         }
         Ok((tex, &known[&handle]))
     }

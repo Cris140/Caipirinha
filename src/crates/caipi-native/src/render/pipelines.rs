@@ -100,6 +100,8 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// Cached `ExecuteIndirect` multidraw command signatures indexed by [`super::multidraw::DrawKind`].
+    multidraw: [OnceLock<Option<Arc<super::multidraw::BatchSig>>>; 3],
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -323,7 +325,16 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            multidraw: [const { OnceLock::new() }; 3],
         }
+    }
+
+    /// Returns the cached `ExecuteIndirect` multidraw signature for this pipeline and `kind`, building it lazily once.
+    pub(crate) fn multidraw_sig(&self, device: &ID3D12Device, kind: super::multidraw::DrawKind) -> Option<Arc<super::multidraw::BatchSig>> {
+        let sig = self.signature.as_ref()?;
+        self.multidraw[kind as usize]
+            .get_or_init(|| super::multidraw::BatchSig::build(device, sig, &self.plan, kind))
+            .clone()
     }
 }
 
@@ -471,6 +482,10 @@ impl Pipelines {
         self.most
     }
 
+    pub(crate) fn pack(&self) -> &Pack {
+        &self.shared.pack
+    }
+
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
@@ -609,6 +624,30 @@ impl Pipelines {
     /// What is kept on disk, in words.
     pub(crate) fn kept(&self) -> String {
         self.shared.compiled.as_ref().map_or("nothing is kept on disk".into(), Compiled::line)
+    }
+
+    /// The binding data of a compute program in the pack, if present.
+    pub(crate) fn pack_bindings(&self, hash: u64) -> Option<Arc<Bindings>> {
+        self.shared.pack.find(hash, Stage::Compute).map(|p| p.bindings)
+    }
+
+    /// Compiles a standalone compute pipeline for `dxil` with custom `bindings` (used by `raw_shadows`).
+    pub(crate) fn make_raw_compute(&self, hash: u64, dxil: &[u8], bindings: Bindings) -> Result<Arc<Made>, String> {
+        let rootsig::Signature { bytes, plan } =
+            rootsig::build(&[(Stage::Compute, &bindings)], false).map_err(|e| format!("{hash:016x}: {e}"))?;
+        let (signature, plan) = self.shared.signature(bytes, plan)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer live for the call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&signature) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+            ..Default::default()
+        };
+        // SAFETY: valid device, root signature, and DXIL container.
+        let pso: ID3D12PipelineState = unsafe { self.shared.device.CreateComputePipelineState(&desc) }
+            .map_err(|e| format!("{hash:016x}: CreateComputePipelineState: {e}"))?;
+        let made = Arc::new(Made::new(plan, Some(signature), Rectangles::No, None, NAMELESS));
+        made.finish(Ok(pso));
+        Ok(made)
     }
 }
 
@@ -1452,7 +1491,7 @@ pub(crate) mod tests {
             return None;
         }
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join("caipi_native_render_test");
+        let dir = std::env::temp_dir().join("hustler_pc_render_test");
         std::fs::create_dir_all(&dir).unwrap();
         let name = format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
         let (hlsl, dxil) = (dir.join(format!("{name}.hlsl")), dir.join(format!("{name}.dxil")));
@@ -1980,6 +2019,7 @@ pub(crate) mod tests {
             Source::Constant { slot: 1, dword: 3 } => 0.25f32.to_bits(),
             Source::QuadMask => mask,
             Source::Zero => 0,
+            Source::One => 1,
             other => panic!("{other:?}"),
         };
         let rectangle = |vertex| described(vertex, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..depth_alone() });
@@ -2089,6 +2129,7 @@ pub(crate) mod tests {
                     card.draw(with, false, |from| match from {
                         Source::Constant { slot: 1, dword: 3 } => word,
                         Source::QuadMask | Source::Zero => 0,
+                        Source::One => 1,
                         other => panic!("{other:?}"),
                     })
                 };
@@ -2348,7 +2389,7 @@ pub(crate) mod tests {
     }
 
     fn watched() -> bool {
-        std::env::var_os("CAIPI_NATIVE_D3D_DEBUG").is_some()
+        std::env::var_os("HUSTLER_D3D_DEBUG").is_some()
     }
 
     /// Makes `these` on eight threads and adds how it went.
@@ -2381,7 +2422,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The device a run is on: the card, or Windows' own in software (`CAIPI_NATIVE_WARP`, 1 or 0, against what the run takes by itself).
+    /// The device a run is on: the card, or Windows' own in software (`HUSTLER_WARP`, 1 or 0, against what the run takes by itself).
     ///
     /// What makes a pipeline right or wrong (its root signature, its programs, how they fit, its state) D3D12 checks by itself before the
     /// driver sees it, so the software device tells it as well, in a twentieth of the time. And it leaves nothing on the disk: the driver
@@ -2390,7 +2431,7 @@ pub(crate) mod tests {
     fn chosen_device(software: bool) -> ID3D12Device {
         // (Also for the software device: it turns the debug layer on where that is asked for.)
         let device = device().expect("a D3D12 device");
-        let software = std::env::var("CAIPI_NATIVE_WARP").map_or(software, |v| v != "0");
+        let software = std::env::var("HUSTLER_WARP").map_or(software, |v| v != "0");
         let device = if software { software_device() } else { device };
         // SAFETY: plain questions.
         let on = unsafe { factory().EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).unwrap().GetDesc1().unwrap() };
@@ -2410,11 +2451,11 @@ pub(crate) mod tests {
         made.unwrap()
     }
 
-    /// With `CAIPI_NATIVE_PACK=<render.pack>` and `CAIPI_NATIVE_CREATED=<created.bin>` of a run on a screen in HDR: what it asked for of [`super::super::own`]
+    /// With `HUSTLER_PACK=<render.pack>` and `HUSTLER_CREATED=<created.bin>` of a run on a screen in HDR: what it asked for of [`super::super::own`]
     /// is made.
     #[test]
     fn what_a_bright_screen_wants_is_made() {
-        let (Some(pack), Some(list)) = (std::env::var_os("CAIPI_NATIVE_PACK"), std::env::var_os("CAIPI_NATIVE_CREATED")) else { return };
+        let (Some(pack), Some(list)) = (std::env::var_os("HUSTLER_PACK"), std::env::var_os("HUSTLER_CREATED")) else { return };
         let device = device().unwrap();
         let pipelines = Pipelines::new(&device, Arc::new(Pack::open(Path::new(&pack)).unwrap()), 1).unwrap();
         let all = created::pipelines(Path::new(&list)).unwrap();
@@ -2493,13 +2534,13 @@ pub(crate) mod tests {
         went.print(began);
     }
 
-    /// Every pair of the file of slim programs (`CAIPI_TEST_SLIM`; that of sixteen bits side by side does as well), one pipeline of the game's for each and form, `CAIPI_NATIVE_PART=2/10` of them: made,
+    /// Every pair of the file of slim programs (`CAIPI_TEST_SLIM`; that of sixteen bits side by side does as well), one pipeline of the game's for each and form, `HUSTLER_PART=2/10` of them: made,
     /// with nothing to complain about, and really of the slim programs.
     #[test]
     #[ignore = "needs the pack, the list of the game's pipelines and the slim programs; minutes"]
     fn the_games_slim_pairs_are_made() {
         const AT_A_TIME: usize = 400;
-        let (part, of) = std::env::var("CAIPI_NATIVE_PART").ok().and_then(|p| p.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((1, 1));
+        let (part, of) = std::env::var("HUSTLER_PART").ok().and_then(|p| p.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((1, 1));
         let device = chosen_device(false);
         let pack = Arc::new(Pack::open(&real()).unwrap().with_slim(std::env::var_os("CAIPI_TEST_SLIM").map(Into::into)));
         assert!(pack.slim().is_some_and(|s| s.pairs() > 100));
@@ -2528,7 +2569,7 @@ pub(crate) mod tests {
 
     /// Every program of the pack that traces rays, on the card (the software device traces none).
     #[test]
-    #[ignore = "needs a pack with programs that trace rays (`CAIPI_NATIVE_TEST_PACK`)"]
+    #[ignore = "needs a pack with programs that trace rays (`HUSTLER_TEST_PACK`)"]
     fn the_programs_that_trace_rays_are_made() {
         let device = chosen_device(false);
         let pack = Arc::new(Pack::open(&real()).unwrap());
@@ -2542,13 +2583,13 @@ pub(crate) mod tests {
         assert!(!these.is_empty());
     }
 
-    /// (d) All of the game's pipelines, on the software device. `CAIPI_NATIVE_PART=2/10`: the second tenth; `CAIPI_NATIVE_QUAD=1`: with the quad
-    /// mask; `CAIPI_NATIVE_KIND=compute`: those of kinds that begin so; `CAIPI_NATIVE_EACH=programs`: one of each set of programs, `=states`: one of
+    /// (d) All of the game's pipelines, on the software device. `HUSTLER_PART=2/10`: the second tenth; `HUSTLER_QUAD=1`: with the quad
+    /// mask; `HUSTLER_KIND=compute`: those of kinds that begin so; `HUSTLER_EACH=programs`: one of each set of programs, `=states`: one of
     /// each graphics state with each set of targets a pixel program writes.
     ///
     /// The software device is not for everything. For some programs it needs half a minute and seven gigabytes, most of those mesh programs, and
     /// it goes on with its work behind the pipelines' making, so that a long run fills the memory: run it in parts. For the mesh programs the
-    /// card is the better one (`CAIPI_NATIVE_WARP=0`), first each set of programs and then each state: what D3D12 looks at is how the programs fit
+    /// card is the better one (`HUSTLER_WARP=0`), first each set of programs and then each state: what D3D12 looks at is how the programs fit
     /// their signature and each other, the state in itself, and the state against what the pixel program writes. (The driver keeps some
     /// 130 KB on the disk for each new set of programs.)
     #[test]
@@ -2557,8 +2598,8 @@ pub(crate) mod tests {
         // (So many at a time: a state takes memory for as long as it is kept.)
         const AT_A_TIME: usize = 500;
         let asked = |name: &str| std::env::var(name).unwrap_or_default();
-        let (quad, wanted, each) = (!asked("CAIPI_NATIVE_QUAD").is_empty(), asked("CAIPI_NATIVE_KIND"), asked("CAIPI_NATIVE_EACH"));
-        let (part, of) = asked("CAIPI_NATIVE_PART").split_once('/').map_or((1, 1), |(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+        let (quad, wanted, each) = (!asked("HUSTLER_QUAD").is_empty(), asked("HUSTLER_KIND"), asked("HUSTLER_EACH"));
+        let (part, of) = asked("HUSTLER_PART").split_once('/').map_or((1, 1), |(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
         let device = chosen_device(true);
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let all = created::pipelines(Path::new(created::REAL)).unwrap();

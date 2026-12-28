@@ -75,9 +75,9 @@ impl Behind {
         Ok(Behind { queue, done, rooms: Mutex::default(), turns, frames: zero(), bytes: zero(), busy: zero(), gaps: zero() })
     }
 
-    /// As the switch says: off unless it is asked for.
+    /// As the switch says: on unless turned off (`CAIPI_PC_ROWS_BEHIND=0`).
     pub(crate) fn asked() -> ByTurns {
-        ByTurns::says(Some(std::env::var("CAIPI_PC_ROWS_BEHIND").as_deref().unwrap_or("0")))
+        ByTurns::says(Some(std::env::var("CAIPI_PC_ROWS_BEHIND").as_deref().unwrap_or("1")))
     }
 
     pub(crate) fn done(&self) -> &ID3D12Fence {

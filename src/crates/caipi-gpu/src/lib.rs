@@ -78,6 +78,11 @@ pub mod dlssfg;
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
+
+/// Dedicated video memory of the active host GPU adapter in bytes (0 before device creation).
+pub fn adapter_memory() -> u64 {
+    host::host().map_or(0, |h| h.adapter_memory())
+}
 pub mod ffx;
 pub mod fsr;
 /// Intel XeSS super resolution, a fourth upscaler (`CAIPI_UPSCALER=xess`; off unless chosen).

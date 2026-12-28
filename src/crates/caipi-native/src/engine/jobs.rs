@@ -101,8 +101,20 @@ struct Look {
     at_once: u32,
 }
 
-const USUAL: Look = Look { micros: 30, crowded: 30, at_once: ALL };
+#[cfg(test)]
+const USUAL: Look = Look { micros: 15, crowded: 15, at_once: 3 };
 const ALL: u32 = 64;
+
+/// Default look window scaled by logical CPU threads (from LMB v0.9.0):
+/// `< 8` threads stay off to avoid starving sibling work; `>= 8` threads spin
+/// up to `15 us` with at most `min(threads / 4, 3)` workers spinning at once.
+fn default_look(logical_threads: usize) -> Look {
+    if logical_threads < 8 {
+        Look { micros: 0, crowded: 0, at_once: ALL }
+    } else {
+        Look { micros: 15, crowded: 15, at_once: ((logical_threads / 4) as u32).clamp(1, 3) }
+    }
+}
 
 impl std::fmt::Display for Look {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -367,37 +379,49 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     if look.micros == 0 {
         return 0;
     }
+    let mut claimed = false;
+    let mut spinning = state.looking.0.load(Relaxed);
+    while spinning < look.at_once {
+        match state.looking.0.compare_exchange_weak(spinning, spinning + 1, Acquire, Relaxed) {
+            Ok(_) => {
+                claimed = true;
+                break;
+            }
+            Err(now) => spinning = now,
+        }
+    }
+    if !claimed {
+        return 0;
+    }
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
-        // SAFETY: the engine's own, or none.
-        let second = unsafe { pool.second.as_ref() };
-        let (begun, most, crowded) = (ticks(), u64::from(look.micros) * state.ticks, u64::from(look.crowded) * state.ticks);
-        let gone = loop {
-            for from in [Some(pool), second].into_iter().flatten() {
-                if from.has_some() {
-                    // SAFETY: by contract. (Somebody else may have been quicker.)
-                    found = unsafe { take(from) };
-                    if found != 0 {
-                        break;
-                    }
+    // SAFETY: the engine's own, or none.
+    let second = unsafe { pool.second.as_ref() };
+    let (begun, most, crowded) = (ticks(), u64::from(look.micros) * state.ticks, u64::from(look.crowded) * state.ticks);
+    let gone = loop {
+        for from in [Some(pool), second].into_iter().flatten() {
+            if from.has_some() {
+                // SAFETY: by contract. (Somebody else may have been quicker.)
+                found = unsafe { take(from) };
+                if found != 0 {
+                    break;
                 }
             }
-            let gone = ticks().saturating_sub(begun);
-            if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
-                break gone;
-            }
-            if gone >= crowded && COMING.0.load(Relaxed) != 0 {
-                count(What::Left, 1);
-                break gone;
-            }
-            for _ in 0..PAUSES {
-                _mm_pause();
-            }
-        };
-        count(if found != 0 { What::Found } else { What::Nothing }, 1);
-        count(What::Looked, gone);
-    }
-    state.looking.0.fetch_sub(1, Relaxed);
+        }
+        let gone = ticks().saturating_sub(begun);
+        if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
+            break gone;
+        }
+        if gone >= crowded && COMING.0.load(Relaxed) != 0 {
+            count(What::Left, 1);
+            break gone;
+        }
+        for _ in 0..PAUSES {
+            _mm_pause();
+        }
+    };
+    count(if found != 0 { What::Found } else { What::Nothing }, 1);
+    count(What::Looked, gone);
+    state.looking.0.fetch_sub(1, Release);
     found
 }
 
@@ -458,11 +482,12 @@ unsafe extern "system" fn wake(event: usize) -> i32 {
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let asked = std::env::var("CAIPI_PC_JOB_LOOK").ok();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let looks = asked.as_deref().and_then(looks).unwrap_or_else(|| {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: CAIPI_PC_JOB_LOOK={asked} says nothing: microseconds[/microseconds][xworkers], up to {MOST} of them");
         }
-        vec![USUAL]
+        vec![default_look(threads)]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
@@ -632,16 +657,20 @@ mod tests {
 
     #[test]
     fn several_take_turns_once_the_world_is_there() {
-        let state = State::new(0, vec![USUAL, Look { micros: 15, crowded: 4, at_once: ALL }]);
-        assert_eq!((state.now.load(Relaxed), state.look(LOADING)), (LOADING, USUAL));
+        let thirty = Look { micros: 30, crowded: 30, at_once: ALL };
+        let state = State::new(0, vec![thirty, Look { micros: 15, crowded: 4, at_once: ALL }]);
+        assert_eq!((state.now.load(Relaxed), state.look(LOADING)), (LOADING, thirty));
         assert_eq!((state.turn_over(), state.now.load(Relaxed)), ("30".into(), LOADING));
         state.frame(Duration::from_millis(16));
         for (says, then) in [("30", 1), ("15/4", 0), ("30", 1)] {
             state.frame(Duration::from_millis(16));
             assert_eq!((state.turn_over(), state.now.load(Relaxed)), (says.into(), then));
         }
-        let alone = State::new(0, vec![USUAL]);
+        let alone = State::new(0, vec![thirty]);
         alone.frame(Duration::from_millis(16));
         assert_eq!([0; 2].map(|_| (alone.turn_over(), alone.now.load(Relaxed))), [0; 2].map(|_| ("30".to_string(), 0)));
+        assert_eq!(default_look(4), Look { micros: 0, crowded: 0, at_once: ALL });
+        assert_eq!(default_look(8), Look { micros: 15, crowded: 15, at_once: 2 });
+        assert_eq!(default_look(16), Look { micros: 15, crowded: 15, at_once: 3 });
     }
 }

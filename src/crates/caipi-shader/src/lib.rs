@@ -174,9 +174,56 @@ pub const SWITCHES: &[&str] = &[
     "CAIPI_SHADOW_PAIRS",
     "CAIPI_SHADOW_WAVE32",
     "CAIPI_SHIFT_BRANCH",
+    "CAIPI_SOFT_RT",
+    "CAIPI_SOFT_RT_MISS",
     "CAIPI_TILE_BALANCE_CLAMP",
     "CAIPI_TRAPPED_SKIPS",
     "CAIPI_USER_ZERO_PS_ONLY",
     "CAIPI_W32_BARRIER_SAFE",
     "CAIPI_WATERFALL_ONCE",
 ];
+
+/// Software ray-tracing mode (`CAIPI_SOFT_RT=1`, or enabled at runtime on GPUs below DXR 1.1
+/// such as GTX 16xx): keeps the title's BVH walks instead of substituting DXR 1.1 inline
+/// `RayQuery` sites.
+static SOFT_RT_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Fast Soft RT miss mode (`CAIPI_SOFT_RT_MISS=1`, or enabled at runtime on GPUs below DXR 1.1):
+/// every BVH node test answers an immediate miss (or a synthetic hit for `OCCLUDED_WALKS`),
+/// emitting zero DXR 1.1 instructions and zero `SLOT_MEMORY`/`SLOT_FAULTS` accesses.
+static SOFT_RT_MISS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_soft_rt(on: bool) {
+    SOFT_RT_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_soft_rt_miss(on: bool) {
+    SOFT_RT_MISS_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn soft_rt() -> bool {
+    match SOFT_RT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("CAIPI_SOFT_RT").is_ok_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+pub fn soft_rt_miss() -> bool {
+    match SOFT_RT_MISS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("CAIPI_SOFT_RT_MISS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}

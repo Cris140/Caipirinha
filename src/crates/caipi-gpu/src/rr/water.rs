@@ -323,6 +323,7 @@ fn depth_view(desc: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
     let view = match desc.Format {
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
         DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
         _ => return None,
     };
@@ -353,14 +354,21 @@ pub(crate) fn keep(list: &HostList, bound: Bound, compute: bool) -> bool {
     })
 }
 
+/// Right after the native renderer's water ray prepass (`crate::native::water`):
+/// copies `surface` and `depth` directly from the host resources already in
+/// shader-resource layout on `list`.
+pub(crate) fn keep_resources(list: &HostList, surface: &ID3D12Resource, depth: &ID3D12Resource) -> bool {
+    record_kept_resources(list, surface, depth).unwrap_or_else(|why| {
+        left_out(&why);
+        false
+    })
+}
+
 fn record_kept(list: &HostList, bound: Bound, compute: bool) -> Result<bool, String> {
     // Shown on the graphics queue: a write from another could meet its read.
     if compute {
         return Err("its rays are prepared on the compute queue".to_owned());
     }
-    let Some(host) = crate::host::host() else {
-        return Err("host device unavailable".to_owned());
-    };
     let copy = |resource: usize| {
         let held = crate::resource::held_texture(resource).ok_or("one of its textures is released")?;
         if crate::resource::alias_of(held.get()).is_some() {
@@ -369,8 +377,15 @@ fn record_kept(list: &HostList, bound: Bound, compute: bool) -> Result<bool, Str
         crate::resource::host_copy_made(held.get()).ok_or("one of its textures has no host copy")
     };
     let (surface, depth) = (copy(bound.surface)?, copy(bound.depth)?);
+    record_kept_resources(list, &surface.texture, &depth.texture)
+}
+
+fn record_kept_resources(list: &HostList, surface: &ID3D12Resource, depth: &ID3D12Resource) -> Result<bool, String> {
+    let Some(host) = crate::host::host() else {
+        return Err("host device unavailable".to_owned());
+    };
     // SAFETY: live D3D12 resources, both of them.
-    let (surface_desc, depth_desc) = unsafe { (surface.texture.GetDesc(), depth.texture.GetDesc()) };
+    let (surface_desc, depth_desc) = unsafe { (surface.GetDesc(), depth.GetDesc()) };
     let (size, views) = readable(&surface_desc, &depth_desc)
         .ok_or_else(|| format!("its surface is {}, its depth {}", shape(&surface_desc), shape(&depth_desc)))?;
     let now = crate::queue::presented() + 1;
@@ -390,7 +405,7 @@ fn record_kept(list: &HostList, bound: Bound, compute: bool) -> Result<bool, Str
     let Some(kept) = &water.kept else {
         return Err("no texture to keep it in".to_owned());
     };
-    let from = [(&surface.texture, views[0]), (&depth.texture, views[1])];
+    let from = [(surface, views[0]), (depth, views[1])];
     record_keep(list, &host.device, made, from, kept)?;
     water.turns.kept_in = Some(now);
     KEPT.fetch_add(1, Relaxed);

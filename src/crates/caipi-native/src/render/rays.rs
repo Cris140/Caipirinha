@@ -94,7 +94,11 @@ impl Inputs {
             tracing::info!(on, "PC renderer: structures of instances are built fast, as the engine asks (CAIPI_PC_TOP_QUICK)");
             on
         });
-        self.wanted_if(*QUICK)
+        let mut flags = self.wanted_if(*QUICK);
+        if self.kind == TOP && tlas_every() > 1 {
+            flags |= ALLOW_UPDATE;
+        }
+        flags
     }
 
     fn wanted_if(&self, quick: bool) -> u32 {
@@ -247,6 +251,100 @@ impl Geometry {
     }
 }
 
+/// `CAIPI_PC_RT_UPDATE_EVERY`: BLAS refits run every N frames per structure (1 = every frame, default 1).
+pub(super) fn update_every() -> u64 {
+    static N: LazyLock<u64> = LazyLock::new(|| {
+        let n = std::env::var("CAIPI_PC_RT_UPDATE_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        tracing::info!(n, "PC renderer: ray-tracing BLAS refit cadence (CAIPI_PC_RT_UPDATE_EVERY)");
+        n
+    });
+    *N
+}
+
+/// `CAIPI_PC_RT_INSTANCE_CULL`: world-radius / distance threshold below which small distant BLASes are culled from TLAS (0 = off, default 0).
+pub(crate) fn instance_cull() -> f32 {
+    static R: LazyLock<f32> = LazyLock::new(|| {
+        let r = std::env::var("CAIPI_PC_RT_INSTANCE_CULL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.05);
+        let r = if r > 0.0 { r.max(0.0005) } else { 0.0 };
+        tracing::info!(ratio = r, "PC renderer: ray-tracing small/far instance culling (CAIPI_PC_RT_INSTANCE_CULL)");
+        r
+    });
+    *R
+}
+
+/// `CAIPI_PC_RT_INSTANCE_CULL_TRIS`: max triangle count of a BLAS inspected by instance culling (default 128, 1..=1024).
+pub(super) fn instance_cull_tris() -> u32 {
+    static N: LazyLock<u32> = LazyLock::new(|| {
+        std::env::var("CAIPI_PC_RT_INSTANCE_CULL_TRIS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(128)
+            .clamp(1, 1024)
+    });
+    *N
+}
+
+/// Picks camera world position vs origin when a TLAS is in camera-relative space (matching `caipi-gpu/src/rt.rs`).
+pub(super) fn eye_in_space(camera: [f32; 3], descs: &[[u32; 16]]) -> [f32; 3] {
+    let mut named = 0usize;
+    for d in descs {
+        if d[14] != 0 || d[15] != 0 {
+            named += 1;
+        }
+    }
+    if named == 0 {
+        return camera;
+    }
+    let step = descs.len().div_ceil(64).max(1);
+    let (mut to_camera, mut to_origin, mut n) = (0.0f64, 0.0f64, 0u32);
+    for d in descs.iter().step_by(step) {
+        if d[14] == 0 && d[15] == 0 {
+            continue;
+        }
+        let t = [d[3], d[7], d[11]].map(|w| f64::from(f32::from_bits(w)));
+        if !t.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let c = [t[0] - f64::from(camera[0]), t[1] - f64::from(camera[1]), t[2] - f64::from(camera[2])];
+        to_camera += (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        to_origin += (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+        n += 1;
+    }
+    if n > 0 && to_origin < 0.5 * to_camera { [0.0; 3] } else { camera }
+}
+
+/// `CAIPI_PC_RT_TLAS_EVERY`: TLAS full rebuild cadence (1 = every frame, default 1; in-between frames skip or update in place only when every instance's BLAS/flags/mask match).
+pub(super) fn tlas_every() -> u64 {
+    static N: LazyLock<u64> = LazyLock::new(|| {
+        let n = std::env::var("CAIPI_PC_RT_TLAS_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        tracing::info!(n, "PC renderer: ray-tracing TLAS full-rebuild cadence (CAIPI_PC_RT_TLAS_EVERY)");
+        n
+    });
+    *N
+}
+
+/// `CAIPI_PC_RT_SKIP_REFIT_POS`: skip re-running the positions copy compute shader on BLAS refits when the pool slice is reused (default on).
+pub(super) fn skip_refit_pos() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = !std::env::var("CAIPI_PC_RT_SKIP_REFIT_POS").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "PC renderer: skip positions pass on BLAS refits (CAIPI_PC_RT_SKIP_REFIT_POS)");
+        on
+    });
+    *ON
+}
+
 /// What a structure was built as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
@@ -255,6 +353,8 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Instance count for TLAS (used to decide whether in-place update is valid).
+    pub(super) count: u32,
 }
 
 /// Memory of one structure.
@@ -297,6 +397,11 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
+    pub(super) skipped_refits: AtomicU64,
+    pub(super) tlas_updated: AtomicU64,
+    pub(super) tlas_skipped: AtomicU64,
+    pub(super) tlas_culled: AtomicU64,
+    pub(super) skipped_positions: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -304,20 +409,52 @@ pub(crate) struct Counts {
     refused: AtomicU64,
 }
 
+/// What a top-level build does under `CAIPI_PC_RT_TLAS_EVERY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TlasPlan {
+    Build,
+    Update,
+    Skip,
+}
+
+struct KeptTlas {
+    flags: u32,
+    count: u32,
+    built: u64,
+    writes: u64,
+    dirty: bool,
+    xform_hash: u64,
+    ids: Vec<[u32; 4]>,
+    names: Vec<u64>,
+}
+
+/// Virtual base address for synthetic structure handles in Soft RT mode (never dereferenced by GPU).
+const SOFT_BASE: u64 = 0x0000_7E00_0000_0000;
+
 /// See the module.
 pub(crate) struct Rays {
-    device: ID3D12Device5,
-    structures: Field,
+    device: Option<ID3D12Device5>,
+    structures: Option<Field>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
-    pool: Field,
+    pool: Option<Field>,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
-    places: Mapped,
+    places: Option<Mapped>,
+    /// Bump cursor within [`SOFT_BASE`]..[`SOFT_BASE`]+[`SPAN`] used when running in Soft RT mode (zero VRAM).
+    soft_next: AtomicU64,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
+    /// Kept TLAS instance identities for safe `Skip` / `PERFORM_UPDATE` decisions.
+    kept_tlas: Mutex<HashMap<u64, KeptTlas>>,
+    /// Incremented whenever any BLAS is refitted in place.
+    bottom_writes: AtomicU64,
+    /// Incremented whenever any structure is built, compacted, or freed (invalidates per-recorder lock-free lookup caches).
+    generation: AtomicU64,
+    /// Last camera world position and the frame it was captured on (for RT instance culling).
+    camera: Mutex<Option<(u64, [f32; 3])>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
-    pub(super) signature: ID3D12RootSignature,
-    programs: [ID3D12PipelineState; 4],
+    signature: Option<ID3D12RootSignature>,
+    programs: Option<[ID3D12PipelineState; 4]>,
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -338,32 +475,66 @@ unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
 
-/// What reads and writes structures, and what builds them, waits for what did before.
-pub(super) fn barrier(list: impl Into<List>) {
+/// Between compute unpacking and RT structure builds / positions passes.
+pub(super) fn barrier_unpack(list: impl Into<List>) {
     // SAFETY: a list of the caller's.
-    unsafe { list.into().with::<u8>(&[], |l, _| barrier_in(l)) };
+    unsafe { list.into().with::<u8>(&[], |l, _| barrier_unpack_in(l)) };
 }
 
-fn barrier_in(list: &ID3D12GraphicsCommandList7) {
-    let structures = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-        AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+fn barrier_unpack_in(list: &ID3D12GraphicsCommandList7) {
+    let g = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0),
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
     };
-    let memory = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
-    let all = [memory, structures];
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: all.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g },
     };
-    // SAFETY: a list of the caller's; the barriers live for the call.
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
+
+/// What reads and writes structures, and what builds them, waits for what did before.
+pub(super) fn barrier(list: impl Into<List>, compute: bool) {
+    // SAFETY: a list of the caller's.
+    unsafe { list.into().with::<u8>(&[], move |l, _| barrier_in(l, compute)) };
+}
+
+fn barrier_in(list: &ID3D12GraphicsCommandList7, compute: bool) {
+    let shading = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+    let structures = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC(
+            shading.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        ),
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &structures },
+    };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
     unsafe { list.Barrier(&[group]) };
 }
 
@@ -421,9 +592,32 @@ impl Rays {
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         // SAFETY: a plain query into our own structure.
-        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) }.map_err(err("options 5"))?;
-        if options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
-            return Err("this card traces no rays out of ordinary programs (DXR 1.1), which the game's light needs".into());
+        let _ = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) };
+        if super::soft_rt::on() || options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
+            tracing::info!("PC renderer: ray-tracing structures disabled (Soft RT mode, 0 MiB allocated)");
+            return Ok(Rays {
+                device: None,
+                structures: None,
+                pool: None,
+                places: None,
+                soft_next: AtomicU64::new(ALIGN),
+                nothing: 0,
+                least: ALIGN,
+                on: false,
+                not_again: 0,
+                taken: Mutex::default(),
+                kept_tlas: Mutex::default(),
+                bottom_writes: AtomicU64::new(0),
+                generation: AtomicU64::new(1),
+                camera: Mutex::default(),
+                dealt: Mutex::default(),
+                signature: None,
+                programs: None,
+                frame: AtomicU64::new(0),
+                old: Mutex::default(),
+                past: Mutex::default(),
+                counts: Counts::default(),
+            });
         }
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
@@ -454,23 +648,45 @@ impl Rays {
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         Ok(Rays {
-            device: own,
+            device: Some(own),
             nothing,
             least,
             on: std::env::var("CAIPI_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not(),
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
-            structures,
-            pool,
-            places,
+            structures: Some(structures),
+            pool: Some(pool),
+            places: Some(places),
+            soft_next: AtomicU64::new(ALIGN),
             taken: Mutex::default(),
+            kept_tlas: Mutex::default(),
+            bottom_writes: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+            camera: Mutex::default(),
             dealt: Mutex::default(),
-            signature,
-            programs,
+            signature: Some(signature),
+            programs: Some(programs),
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
         })
+    }
+
+    #[inline]
+    fn va_base(&self) -> u64 {
+        self.structures.as_ref().map_or(SOFT_BASE, |s| s.va)
+    }
+
+    fn soft_alloc(&self, bytes: u64) -> u64 {
+        let step = bytes.max(ALIGN).next_multiple_of(ALIGN);
+        let prev = self.soft_next.fetch_add(step, Relaxed);
+        let limit = SPAN - (1 << 20);
+        if prev + step < limit {
+            prev
+        } else {
+            self.soft_next.store(ALIGN + step, Relaxed);
+            ALIGN
+        }
     }
 
     /// Structures are built.
@@ -483,8 +699,12 @@ impl Rays {
         flags & !self.not_again | PERFORM_UPDATE
     }
 
+    pub(super) fn signature(&self) -> &ID3D12RootSignature {
+        self.signature.as_ref().expect("rays signature only used when rays.on()")
+    }
+
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
-        &self.programs[which as usize]
+        &self.programs.as_ref().expect("rays programs only used when rays.on()")[which as usize]
     }
 
     fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
@@ -493,15 +713,33 @@ impl Rays {
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
     pub(super) fn pool(&self) -> u64 {
-        self.pool.va
+        self.pool.as_ref().map_or(0, |p| p.va)
+    }
+    pub(super) fn pool_end(&self) -> u32 {
+        self.pool.as_ref().map_or(0, |p| p.end().min(u64::from(u32::MAX)) as u32)
+    }
+    pub(crate) fn set_camera(&self, eye: [f32; 3]) {
+        if eye.iter().all(|v| v.is_finite()) {
+            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.frame.load(Relaxed), eye));
+        }
+    }
+    pub(super) fn camera_eye(&self) -> Option<[f32; 3]> {
+        let now = self.frame.load(Relaxed);
+        self.camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|&(at, _)| now.saturating_sub(at) <= 8)
+            .map(|(_, eye)| eye)
     }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
-        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
+        let base = self.va_base();
+        let places_va = self.places.as_ref().map_or(0, |p| p.va);
+        (places_va, [base as u32, (base >> 32) as u32, (SPAN / ALIGN) as u32])
     }
 
     /// An address lies in the structures' memory.
     pub(crate) fn holds(&self, at: u64) -> bool {
-        at.wrapping_sub(self.structures.va) < SPAN
+        at.wrapping_sub(self.va_base()) < SPAN
     }
 
     // -----------------------------------------------------------------------
@@ -511,10 +749,13 @@ impl Rays {
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
+        let Some(device) = &self.device else {
+            return [ALIGN, ALIGN, ALIGN];
+        };
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        ask(device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
     }
 
     /// The same for a description of the engine's.
@@ -522,6 +763,10 @@ impl Rays {
     /// # Safety
     /// It and its geometries are alive for the call.
     pub(crate) unsafe fn sizes_of(&self, description: usize) -> [u64; 3] {
+        if self.device.is_none() {
+            self.counts.asked.fetch_add(1, Relaxed);
+            return [ALIGN, ALIGN, ALIGN];
+        }
         // SAFETY: the caller's.
         unsafe {
             let of = get::<Inputs>(description);
@@ -531,12 +776,18 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
-        match self.structures.take(bytes) {
+        let Some(structures) = &self.structures else {
+            let at = self.soft_alloc(bytes);
+            self.counts.taken.fetch_add(1, Relaxed);
+            self.taken().insert(at, Taken { len: bytes.max(ALIGN), ..Default::default() });
+            return Some(SOFT_BASE + at);
+        };
+        match structures.take(bytes) {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
                 self.taken().insert(at, Taken { len: bytes, ..Default::default() });
-                Some(self.structures.va + at)
+                Some(structures.va + at)
             }
             Err(_) => {
                 self.counts.refused.fetch_add(1, Relaxed);
@@ -547,9 +798,14 @@ impl Rays {
 
     /// A stretch the engine deals out by itself: memory comes behind the pieces.
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
-        let at = self.structures.take_bare(bytes)?;
+        let Some(structures) = &self.structures else {
+            let at = self.soft_alloc(bytes);
+            self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+            return Some(SOFT_BASE + at);
+        };
+        let at = structures.take_bare(bytes)?;
         self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
-        Some(self.structures.va + at)
+        Some(structures.va + at)
     }
 
     /// The engine dealt out a piece of its stretch. `false`: there is no memory for it.
@@ -557,8 +813,10 @@ impl Rays {
         if !self.holds(address) || bytes == 0 {
             return false;
         }
-        let at = address - self.structures.va;
-        if self.structures.back(at, bytes).is_err() {
+        let at = address - self.va_base();
+        if let Some(structures) = &self.structures
+            && structures.back(at, bytes).is_err()
+        {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
@@ -578,7 +836,7 @@ impl Rays {
         if !self.holds(address) {
             return false;
         }
-        let at = address - self.structures.va;
+        let at = address - self.va_base();
         self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
         // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
@@ -592,7 +850,9 @@ impl Rays {
             let (at, bytes) = stretches.swap_remove(i);
             let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
-            self.structures.leave_bare(at, bytes, now);
+            if let Some(structures) = &self.structures {
+                structures.leave_bare(at, bytes, now);
+            }
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
@@ -607,23 +867,33 @@ impl Rays {
 
     /// What became of each structure, a line each: the frame, what, its address, and a number (bytes, an entry, flags, or another address).
     pub(super) fn past(&self) -> String {
+        let base = self.va_base();
         let all = self.past.lock().unwrap_or_else(|e| e.into_inner());
         let mut text = format!("now {}\n", self.frame.load(Relaxed));
-        all.iter().for_each(|(frame, what, at, number)| text.push_str(&format!("{frame} {what} {:#x} {number:#x}\n", self.structures.va + at)));
+        all.iter().for_each(|(frame, what, at, number)| text.push_str(&format!("{frame} {what} {:#x} {number:#x}\n", base + at)));
         text
     }
 
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let addr = self.va_base() + at;
+        self.invalidate_tlas_for(addr);
         // (From here on no structure of instances is built with it.)
-        self.places.put((at / ALIGN) as u32, NOWHERE);
-        if let Some((place, bytes)) = t.beside {
-            self.pool.leave(place, bytes, now);
+        if let Some(places) = &self.places {
+            places.put((at / ALIGN) as u32, NOWHERE);
         }
-        if t.dealt {
-            self.structures.leave_memory(at, t.len, now);
-        } else {
-            self.structures.leave(at, t.len, now);
+        if let Some((place, bytes)) = t.beside
+            && let Some(pool) = &self.pool
+        {
+            pool.leave(place, bytes, now);
+        }
+        if let Some(structures) = &self.structures {
+            if t.dealt {
+                structures.leave_memory(at, t.len, now);
+            } else {
+                structures.leave(at, t.len, now);
+            }
         }
     }
 
@@ -631,43 +901,137 @@ impl Rays {
     // What the recorder does.
     // -----------------------------------------------------------------------
 
+    /// Generation counter for per-recorder lock-free lookup caches.
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Single-lock lookup of whether a structure is built at `address` and its pool offset (`beside`).
+    pub(super) fn lookup(&self, address: u64) -> Option<Option<u64>> {
+        if !self.holds(address) {
+            return None;
+        }
+        let taken = self.taken();
+        let t = taken.get(&(address - self.va_base()))?;
+        t.built.is_some().then(|| t.beside.map(|(place, _)| place))
+    }
+
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken().get(&(address - self.va_base())).map(|t| (t.len, t.built))
+    }
+
+    /// Current frame number.
+    pub(super) fn now_frame(&self) -> u64 {
+        self.frame.load(Relaxed)
+    }
+
+    /// Notes that a BLAS was refitted in place (TLASes must at least update, not skip).
+    pub(super) fn note_blas_refit(&self) {
+        self.bottom_writes.fetch_add(1, Relaxed);
+    }
+
+    /// Marks any kept TLAS referencing `address` (or living at `address`) dirty so it does a full rebuild next.
+    pub(super) fn invalidate_tlas_for(&self, address: u64) {
+        let mut kept = self.kept_tlas.lock().unwrap_or_else(|e| e.into_inner());
+        kept.remove(&address);
+        for k in kept.values_mut() {
+            if k.names.binary_search(&address).is_ok() {
+                k.dirty = true;
+            }
+        }
+    }
+
+    /// Decides whether a TLAS build at `to` can safely be skipped, updated in place (`PERFORM_UPDATE`), or must be rebuilt in full.
+    pub(super) fn plan_tlas(&self, to: u64, flags: u32, count: u32, descs: &[[u32; 16]], frame: u64, every: u64) -> TlasPlan {
+        let mut ids: Vec<[u32; 4]> = Vec::with_capacity(descs.len());
+        let mut names: Vec<u64> = Vec::with_capacity(descs.len());
+        let mut xform_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for d in descs {
+            for &w in &d[..12] {
+                xform_hash ^= u64::from(w);
+                xform_hash = xform_hash.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            let id = [d[12], d[13], d[14], d[15]];
+            ids.push(id);
+            let addr = u64::from(id[2]) | (u64::from(id[3]) << 32);
+            if addr != 0 {
+                names.push(addr);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        let writes = self.bottom_writes.load(Relaxed);
+        let mut kept = self.kept_tlas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.get_mut(&to)
+            && !k.dirty
+            && k.count == count
+            && k.flags == flags
+            && k.ids == ids
+        {
+            let age = frame.saturating_sub(k.built);
+            let phase = frame.wrapping_add((to >> 8).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) % every.max(1) == 0;
+            if age < every && (age == 0 || !phase) {
+                if writes == k.writes && xform_hash == k.xform_hash {
+                    return TlasPlan::Skip;
+                }
+                k.writes = writes;
+                k.xform_hash = xform_hash;
+                return TlasPlan::Update;
+            }
+        }
+        kept.insert(to, KeptTlas { flags, count, built: frame, writes, dirty: false, xform_hash, ids, names });
+        TlasPlan::Build
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: it is one of instances, next time it may be some more.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
-        let at = address.wrapping_sub(self.structures.va);
+    /// Where they go (the same place as before if it serves), or [`NOWHERE`], and whether an existing pool slice was reused.
+    pub(super) fn built_reused(&self, address: u64, built: Built, beside: u64, varies: bool) -> (u32, bool) {
+        let (Some(pool), Some(places)) = (&self.pool, &self.places) else {
+            return (NOWHERE, false);
+        };
+        let at = address.wrapping_sub(self.va_base());
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
         let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
+        let Some(t) = taken.get_mut(&at) else { return (NOWHERE, false) };
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
+        let had = t.beside.is_some();
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
-            self.pool.leave(place, bytes, now);
+            pool.leave(place, bytes, now);
             t.beside = None;
         }
+        let reused = had && t.beside.is_some() && beside != 0;
         if t.beside.is_none() && beside != 0 {
             let bytes = if varies { beside + beside / 4 } else { beside };
-            t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
+            t.beside = pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         // (A structure of instances is none an instance may name: one that still names what lay here before it would have the card build a
         // structure of instances within another, and find nothing in it at all.)
-        self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
-        place.unwrap_or(NOWHERE)
+        places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        (place.unwrap_or(NOWHERE), reused)
+    }
+
+    #[cfg(test)]
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+        self.built_reused(address, built, beside, varies).0
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
     pub(super) fn made_small(&self, from: u64, to: u64) {
-        let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
-        self.notes("made smaller at", from, self.structures.va + to);
+        let (Some(pool), Some(places)) = (&self.pool, &self.places) else { return };
+        self.invalidate_tlas_for(from);
+        self.invalidate_tlas_for(to);
+        let base = self.va_base();
+        let [from, to] = [from, to].map(|a| a.wrapping_sub(base));
+        self.notes("made smaller at", from, base + to);
         let mut taken = self.taken();
         let Some(&source) = taken.get(&from) else { return };
         if !taken.contains_key(&to) {
@@ -678,16 +1042,18 @@ impl Rays {
         }
         if let Some(t) = taken.get_mut(&to) {
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                pool.leave(place, bytes, self.frame.load(Relaxed));
             }
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
-        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
+    #[cfg(test)]
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
+        self.taken().get(&address.wrapping_sub(self.va_base()))?.beside.map(|(place, _)| place)
     }
 
     /// A buffer the lists recorded so far still use.
@@ -697,32 +1063,40 @@ impl Rays {
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        self.structures.frame(now);
-        self.pool.frame(now);
+        if let Some(structures) = &self.structures {
+            structures.frame(now);
+        }
+        if let Some(pool) = &self.pool {
+            pool.frame(now);
+        }
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
-    pub(super) fn all(&self) -> [(&'static str, &ID3D12Resource, u64); 2] {
-        [("-corners.bin", self.pool.resource(), self.pool.end()), ("-places.bin", &self.places.resource, self.places.bytes)]
+    pub(super) fn all(&self) -> Vec<(&'static str, &ID3D12Resource, u64)> {
+        match (&self.pool, &self.places) {
+            (Some(pool), Some(places)) => vec![("-corners.bin", pool.resource(), pool.end()), ("-places.bin", &places.resource, places.bytes)],
+            _ => Vec::new(),
+        }
     }
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
+        let base = self.va_base();
         let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
-        let mut text = format!("from {:#x}\n", self.structures.va);
+        let mut text = format!("from {base:#x}\n");
         for (at, t) in lines {
             let built = t.built.map_or("not built".into(), |b| format!("flags {:#x}{}", b.flags, if b.small { " made smaller" } else { "" }));
             let beside = t.beside.map_or("nothing beside".into(), |(place, bytes)| format!("beside {place:#x}+{bytes:#x}"));
-            text.push_str(&format!("{:#x} {:#x} {built} {beside}\n", self.structures.va + at, t.len));
+            text.push_str(&format!("{:#x} {:#x} {built} {beside}\n", base + at, t.len));
         }
         text
     }
 
     /// The bytes behind the structures and behind what is kept beside them.
     pub(crate) fn on_card(&self) -> u64 {
-        self.structures.bytes().1 + self.pool.bytes().1
+        self.structures.as_ref().map_or(0, |s| s.bytes().1) + self.pool.as_ref().map_or(0, |p| p.bytes().1)
     }
 
     /// The counters in one line.
@@ -736,11 +1110,12 @@ impl Rays {
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
-        let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
+        let (taken, memory) = self.structures.as_ref().map_or((0, 0), Field::bytes);
+        let (kept, pool) = self.pool.as_ref().map_or((0, 0), Field::bytes);
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory",
+             {} sizes asked, {} taken, {} given back, {} without memory; skipped {} refits and {} positions, {} top updated / {} top skipped / {} top culled",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -759,7 +1134,12 @@ impl Rays {
             n(&c.asked),
             n(&c.taken),
             n(&c.given_back),
-            n(&c.refused)
+            n(&c.refused),
+            n(&c.skipped_refits),
+            n(&c.skipped_positions),
+            n(&c.tlas_updated),
+            n(&c.tlas_skipped),
+            n(&c.tlas_culled),
         )
     }
 }

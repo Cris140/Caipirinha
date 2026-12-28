@@ -111,6 +111,43 @@ impl<'a> Lower<'a> {
         }
         let pointer = x[0];
         let pointer_high = wide.then(|| x[1]);
+        let miss = crate::soft_rt_miss();
+        if miss {
+            let zero = self.s.m.i32(0);
+            let gate = self.begin_guarded(guard);
+            let head = self.cur;
+            let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+            let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+            let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+            let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+            let hit = crate::emit::by_hash::current_lowering().occluded_walks;
+            let boxes = if hit {
+                let not_kind = self.s.m.i32(!7u32);
+                let child = self.s.m.bin(head, Bin::And, pointer, not_kind);
+                let none = self.s.m.i32(bvh::NONE);
+                [child, none, none, none]
+            } else {
+                [bvh::NONE; 4].map(|w| self.s.m.i32(w))
+            };
+            let triangle = if hit {
+                bvh::HIT.map(|f| self.s.m.i32(f.to_bits()))
+            } else {
+                bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+            };
+            let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+            let mut results = Vec::with_capacity(4);
+            for k in 0..4 {
+                let leaf = self.s.m.select(head, is_triangle, triangle[k], other[k]);
+                let res = self.s.m.select(head, is_box, boxes[k], leaf);
+                results.push((res, zero));
+            }
+            let results = self.end_guarded(gate, &results);
+            for (k, &r) in results.iter().enumerate() {
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()
             .map(|&v| self.as_float(v))

@@ -28,6 +28,11 @@ pub(crate) struct Program {
     quad: OnceLock<Arc<Made>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    pub(crate) vrs_flags: u8,
+    pub(crate) half_rate: u8,
+    pub(crate) raw_shadow: u8,
+    pub(crate) ambient_role: u8,
+    pub(crate) compute_hash: u64,
 }
 
 /// The words the engine described an object with.
@@ -104,7 +109,10 @@ impl Programs {
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
     pub(crate) fn keep(&self, list: &Path) -> usize {
         let all = created::pipelines(list).unwrap_or_default();
-        all.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count()
+        all.iter()
+            .filter(|of| !of.compute.is_some_and(|h| super::retranslate::wants_or_soft_rt(self.pipelines.pack(), h)))
+            .filter(|of| self.pipelines.keep(of, false) == Ok(true))
+            .count()
     }
 
     /// A turn of the pipelines is over ([`Pipelines::turn`]). Now and then it is written down what was drawn with lately.
@@ -140,8 +148,13 @@ impl Programs {
                 let whole = self.pipelines.get(&of, false);
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
+                let vrs_flags = super::vrs::classify_pipeline(&of);
+                let half_rate = super::halfrate::classify_compute(of.compute);
+                let raw_shadow = super::raw_shadows::classify(of.compute);
+                let ambient_role = super::ambient::role_of(of.compute);
+                let compute_hash = of.compute.unwrap_or(0);
                 self.counts.objects.fetch_add(1, Relaxed);
-                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, vrs_flags, half_rate, raw_shadow, ambient_role, compute_hash }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

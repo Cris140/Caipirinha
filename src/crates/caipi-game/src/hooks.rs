@@ -1475,6 +1475,9 @@ pub struct Hooks {
     /// The title's lock, job queue pop and frame heap allocation, rewritten by
     /// `apps/caipi` `spinfix.rs` (`CAIPI_TTAS_SPINFIX`).
     pub spin_fixes: Option<SpinFixes>,
+    /// Save/streaming buffer request deadlines converted from console frames to
+    /// unpaused milliseconds (`apps/caipi` `buffer_deadline.rs`).
+    pub buffer_request: Option<BufferRequest>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2293,7 +2296,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         frameheap_buffer_stride: 0x18,
         frameheap_state: 0x77A_E340,
     }),
+    buffer_request: Some(BufferRequest {
+        request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    pub request: Function,
+    pub expired: Function,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`caipi_hle::firstperson`). Seen working in this build on foot and in a

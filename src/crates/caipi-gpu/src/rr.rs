@@ -194,24 +194,25 @@ pub fn status() -> String {
     }
 }
 
-/// The RR preset (`CAIPI_RR_PRESET`: d, e or f; default f). The runtime
-/// (310.9) has D, E and F only, all transformers, and the same cost.
+/// The RR preset (`CAIPI_RR_PRESET`: d, e or f; default e, matching LMB v0.9.0).
+/// The runtime (310.9) has D, E and F only, all transformers, and the same cost.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| preset_of(&std::env::var("CAIPI_RR_PRESET").unwrap_or_default()))
 }
 
+const PRESET_E: u32 = 5;
 const PRESET_F: u32 = 6;
 
 fn preset_of(value: &str) -> u32 {
     match value.trim().to_ascii_lowercase().as_str() {
         "default" | "0" => 0,
         "d" | "4" => 4,
-        "e" | "5" => 5,
-        "f" | "6" | "" => PRESET_F,
+        "e" | "5" | "" => PRESET_E,
+        "f" | "6" => PRESET_F,
         other => {
-            tracing::warn!("CAIPI_RR_PRESET={other} is not d, e or f; F is used");
-            PRESET_F
+            tracing::warn!("CAIPI_RR_PRESET={other} is not d, e or f; E is used");
+            PRESET_E
         }
     }
 }
@@ -255,11 +256,35 @@ fn hit_on() -> bool {
     *ON.get_or_init(|| caipi_core::switch::on("CAIPI_RR_HIT"))
 }
 
+/// `CAIPI_DLSS_REACTIVE` (default `on`): feeds the title's FidelityFX reactive
+/// mask (`0xD8`) into DLSS SR and Ray Reconstruction (`DLSS.Input.Bias.Current.Color.Mask`).
+/// - `0` / `off` / `false` / `no`: disabled (previous behaviour).
+/// - `both` / `all` / `trans`: combines `max(reactive, transparencyAndComposition)` in RR.
+/// - unset / `1` / `on` / `reactive` (default): title reactive mask only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleReactive {
+    Off,
+    Reactive,
+    Both,
+}
+
+pub(crate) fn title_reactive_mode() -> TitleReactive {
+    static MODE: OnceLock<TitleReactive> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("CAIPI_DLSS_REACTIVE").ok().as_deref().map(str::trim) {
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => TitleReactive::Off,
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "both" | "all" | "trans") => TitleReactive::Both,
+            _ => TitleReactive::Reactive,
+        };
+        tracing::info!(?mode, "DLSS: title FidelityFX reactive mask forwarding (CAIPI_DLSS_REACTIVE)");
+        mode
+    })
+}
+
 /// `CAIPI_RR_REACTIVE=1` (off): a reactive mask made from the colour's
 /// brightness (`saturate((luma - 4) / 12) * 0.85`) for RR's history. Off by
-/// default: the title's own mask would come first, which is not taken
-/// here (nor for SR), and the brightness mask is suspected of grain on
-/// bright surfaces.
+/// default: the title's own FidelityFX reactive mask is preferred (`CAIPI_DLSS_REACTIVE`),
+/// and the brightness mask is suspected of grain on bright surfaces.
 fn reactive_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| caipi_core::switch::on("CAIPI_RR_REACTIVE"))
@@ -796,6 +821,8 @@ pub(crate) fn gather(
     render: [u32; 2],
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    title_reactive: Option<&ID3D12Resource>,
+    title_trans: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     let (map, bound) = (plan.map, &plan.bound);
     let (now, limit) = (plan.now, plan.limit);
@@ -856,7 +883,34 @@ pub(crate) fn gather(
         // The reactive mask reads the colour as its own format: a typeless one has none.
         // SAFETY: a live texture.
         let color = color.filter(|c| reactive_on() && !typeless(unsafe { c.GetDesc() }.Format.0 as u32));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let mode = title_reactive_mode();
+        let reactive_in = (mode != TitleReactive::Off)
+            .then_some(title_reactive)
+            .flatten()
+            .and_then(|t| convert::mask_view_format(t).map(|fmt| (t, fmt)));
+        let trans_in = (mode == TitleReactive::Both)
+            .then_some(title_trans)
+            .flatten()
+            .and_then(|t| convert::mask_view_format(t).map(|fmt| (t, fmt)));
+        if reactive_in.is_some() || trans_in.is_some() {
+            static SAID_MASK: AtomicBool = AtomicBool::new(false);
+            if !SAID_MASK.swap(true, Relaxed) {
+                let describe = |m: Option<(&ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)>| {
+                    m.map(|(t, fmt)| {
+                        // SAFETY: live D3D12 resource.
+                        let d = unsafe { t.GetDesc() };
+                        format!("{}x{} f{} (view f{})", d.Width, d.Height, d.Format.0, fmt.0)
+                    })
+                };
+                tracing::info!(
+                    ?mode,
+                    reactive = ?describe(reactive_in),
+                    transparency = ?describe(trans_in),
+                    "Ray Reconstruction: forwarding title FidelityFX reactive mask into RR guides"
+                );
+            }
+        }
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, reactive_in, trans_in, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -888,7 +942,18 @@ pub(crate) fn gather(
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
-    Some(Guides { albedo, specular, normals, roughness, hit, reactive: None, specular_mv, view, _held: held })
+    let reactive = (title_reactive_mode() != TitleReactive::Off)
+        .then_some(title_reactive)
+        .flatten()
+        .filter(|t| {
+            // SAFETY: live texture.
+            let desc = unsafe { t.GetDesc() };
+            desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                && desc.Width >= u64::from(render[0])
+                && desc.Height >= render[1]
+        })
+        .cloned();
+    Some(Guides { albedo, specular, normals, roughness, hit, reactive, specular_mv, view, _held: held })
 }
 
 /// The report's fragment (diagnostics builds): since the last, frames by
@@ -989,13 +1054,14 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_is_d_e_or_f_and_f_by_default() {
-        assert_eq!(preset_of(""), 6);
+    fn the_preset_is_d_e_or_f_and_e_by_default() {
+        assert_eq!(preset_of(""), 5);
         assert_eq!(preset_of(" F "), 6);
         assert_eq!(preset_of("d"), 4);
         assert_eq!(preset_of("E"), 5);
         assert_eq!(preset_of("default"), 0);
-        assert_eq!(preset_of("k"), 6, "an SR preset is not RR's");
+        assert_eq!(preset_of("k"), 5, "an SR preset is not RR's");
+        assert_eq!(preset_name(5), "E");
         assert_eq!(preset_name(6), "F");
     }
 

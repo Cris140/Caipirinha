@@ -117,7 +117,12 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::debug!(options, "XUserAddAsync: the offline local user");
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(options, "XUserAddAsync: returning offline local user (Player)");
+    } else {
+        tracing::debug!(options, "XUserAddAsync: the offline local user");
+    }
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -262,9 +267,14 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// Every input device belongs to the offline local user so the title skips
+/// its boot-time account/controller pairing prompt.
+extern "system" fn find_for_device(_: This, _device: *const c_void, out: *mut Handle) -> HRESULT {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("XUserFindUserByDevice: paired automatically with offline local user (Player)");
+    }
+    put(out, user())
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,

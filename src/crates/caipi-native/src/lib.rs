@@ -1,8 +1,8 @@
 //! The title's graphics drawn straight with Direct3D 12: the engine's own graphics functions are replaced, instead of having each of their console
 //! calls translated.
 //!
-//! Adapted from GPL-3.0-or-later code of another project: its renderer, the parts of the game's memory and of the engine that the renderer needs, and
-//! nothing else of it. The device and its queue for graphics, the window, the upscalers, the files and the settings belong to the program around;
+//! From CoinTosser's Hustler (`hustler-pc`, GPL-3.0-or-later): its renderer, the parts of the game's memory and of the engine that the renderer needs,
+//! and nothing else of it. The device and its queue for graphics, the window, the upscalers, the files and the settings belong to the program around;
 //! what is wanted of that comes and goes through [`Outside`].
 //!
 //! In this order: [`before_device`], the device, [`device_born`] before anything else is made with it, [`install`] while the title's image is mapped and
@@ -108,6 +108,11 @@ pub fn lines() -> Vec<String> {
     render::lines()
 }
 
+/// How many bytes of memory the card has (0 before the renderer is installed).
+pub fn card_memory() -> u64 {
+    render::card_memory()
+}
+
 /// What is counted of the renderer, for a panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Figures {
@@ -139,4 +144,15 @@ pub fn pipelines_waiting() -> u64 {
 /// Wants pictures of everything the renderer draws into, at the end of the next frame: files whose names begin with `path`.
 pub fn contact_sheet(path: &std::path::Path) {
     render::contact_sheet(path);
+}
+
+/// Registers an optional hook run inside the subrender worker pop lock (`0x43C42AC`) after `order::State::take`.
+/// Return `true` if the hook modified the ring head or dropped/re-locked the queue mutex.
+pub fn set_pop_hook(hook: fn(usize) -> bool) {
+    engine::order::set_pop_hook(hook);
+}
+
+/// Registers an optional periodic telemetry line emitted alongside `PC renderer:` logs.
+pub fn set_status_hook(hook: fn() -> Option<String>) {
+    render::set_status_hook(hook);
 }

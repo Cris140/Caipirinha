@@ -231,11 +231,21 @@ impl Recorder {
             let stencil = stencil && of_depth != 0 && matches!(get::<u8>(get::<usize>(of_depth + 8) + 0x3f), 0x14 | 0x76);
             let depth = depth && of_depth != 0;
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
-            let targets: Vec<usize> =
-                (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            let mut targets = [0usize; 8];
+            let mut n_targets = 0usize;
+            for i in 0..count {
+                if targets_of >> i & 1 != 0 {
+                    let v = ctx!(self, at::TARGETS + 8 * i as usize, usize);
+                    if v != 0 {
+                        targets[n_targets] = v;
+                        n_targets += 1;
+                    }
+                }
+            }
+            if n_targets == 0 && !depth && !stencil || !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.put(at::WORKED, 1u8);
             self.barriers();
             let (r, list) = (self.shared(), self.list());
@@ -250,15 +260,36 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
-            for view in targets {
+            for &view in &targets[..n_targets] {
                 match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, get::<[f32; 4]>(value(view))),
+                    Ok((tex, t)) => {
+                        let (handle, words, range, is_array) = (t.at, t.words, t.view_range(), t.is_array(false));
+                        let colour = get::<[f32; 4]>(value(view));
+                        match crate::render::halfrate::plan_clear(&tex, range, is_array) {
+                            crate::render::halfrate::ClearPlan::Keep => list.ClearRenderTargetView(handle, colour),
+                            crate::render::halfrate::ClearPlan::Skip => {}
+                            crate::render::halfrate::ClearPlan::Pieces(pieces) => {
+                                let whole_slices = [range[1], range[2]];
+                                for piece in pieces {
+                                    let h = if piece.slices == whole_slices {
+                                        handle
+                                    } else {
+                                        self.targets.slice_view(&tex, words, false, piece.slices)
+                                    };
+                                    match piece.rects.as_deref() {
+                                        Some(rects) => list.ClearRenderTargetViewRects(h, colour, rects),
+                                        None => list.ClearRenderTargetView(h, colour),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
             if depth || stencil {
                 match self.targets.get(&r.textures, of_depth, true) {
-                    Ok((_, t)) => {
+                    Ok((tex, t)) => {
                         // What a view only tests against is not cleared through it.
                         let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
                         let mut what = D3D12_CLEAR_FLAGS(0);
@@ -268,8 +299,27 @@ impl Recorder {
                             r.counts.kept.fetch_add(1, Relaxed);
                         }
                         if what.0 != 0 {
+                            let (handle, words, range, is_array) = (t.at, t.words, t.view_range(), t.is_array(true));
                             let at = value(of_depth);
-                            list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4));
+                            let (dv, sv) = (get::<f32>(at), get::<u8>(at + 4));
+                            match crate::render::halfrate::plan_clear(&tex, range, is_array) {
+                                crate::render::halfrate::ClearPlan::Keep => list.ClearDepthStencilView(handle, what, dv, sv),
+                                crate::render::halfrate::ClearPlan::Skip => {}
+                                crate::render::halfrate::ClearPlan::Pieces(pieces) => {
+                                    let whole_slices = [range[1], range[2]];
+                                    for piece in pieces {
+                                        let h = if piece.slices == whole_slices {
+                                            handle
+                                        } else {
+                                            self.targets.slice_view(&tex, words, true, piece.slices)
+                                        };
+                                        match piece.rects.as_deref() {
+                                            Some(rects) => list.ClearDepthStencilViewRects(h, what, dv, sv, rects),
+                                            None => list.ClearDepthStencilView(h, what, dv, sv),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -292,6 +342,7 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let r = self.shared();
@@ -331,6 +382,7 @@ impl Recorder {
 
     /// Copies bytes from one title address to another.
     pub(crate) fn copy_bytes(&mut self, to: u64, from: u64, len: u64) -> Result<(), String> {
+        self.flush_batch();
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
@@ -386,6 +438,7 @@ impl Recorder {
         if written.is_empty() || !unsafe { self.begin() } {
             return;
         }
+        self.flush_batch();
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
@@ -489,6 +542,7 @@ impl Recorder {
             if to == 0 || !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
@@ -782,6 +836,7 @@ impl Recorder {
 
     fn wrote(&mut self, side: &Side) {
         if let Side::Ours(t) = side {
+            crate::render::halfrate::note_copy(t.id);
             self.tracker.wrote(t);
         }
     }
@@ -847,6 +902,7 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.flush_batch();
             match self.query_heap(q) {
                 Ok((heap, kind)) => {
                     self.list().BeginQuery(&heap, kind, n);
@@ -865,6 +921,7 @@ impl Recorder {
     pub(crate) unsafe fn query_ends_at(&mut self, q: usize, n: u32) {
         // SAFETY: the caller's.
         unsafe {
+            self.flush_batch();
             match self.query_heap(q) {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
@@ -908,6 +965,7 @@ impl Recorder {
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
             if self.begin() {
+                self.flush_batch();
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
@@ -968,6 +1026,7 @@ impl Recorder {
             if runs.is_empty() || !self.begin() {
                 return;
             }
+            self.flush_batch();
             let r = self.shared();
             let (heap, kind) = match self.query_heap(q) {
                 Ok(h) => h,

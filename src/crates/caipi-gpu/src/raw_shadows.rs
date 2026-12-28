@@ -183,7 +183,7 @@ fn fresh_frames() -> u64 {
 /// known before the upscaling is: for what is drawn ahead of it and leaves its noise to it. In doubt
 /// it is not: raw shadows through DLSS SR are grain, and filtered ones through Ray Reconstruction
 /// only a little softer.
-fn cleans() -> bool {
+pub(crate) fn cleans() -> bool {
     crate::rr::ready() && {
         let bound = crate::rr::gbuffer::latest().map(|bound| bound.frame);
         goes_on(crate::queue::presented() + 1, LAST_FRAME.load(Relaxed), bound, fresh_frames())

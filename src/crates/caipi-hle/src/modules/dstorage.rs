@@ -747,6 +747,12 @@ pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
 
+/// Leaves the folder of [`use_cache`] to another process, for the rest of
+/// this one's life.
+pub fn leave_cache() {
+    store::close();
+}
+
 /// Requests waiting for a worker and running, over every queue.
 #[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {

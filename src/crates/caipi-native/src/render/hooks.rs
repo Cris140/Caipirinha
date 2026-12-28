@@ -130,6 +130,13 @@ pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
 }
 
+/// Optional extra status-line hook printed alongside periodic renderer lines (`fn() -> Option<String>`).
+static STATUS_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn set_status_hook(hook: fn() -> Option<String>) {
+    STATUS_HOOK.store(hook as usize, Release);
+}
+
 impl State {
     fn context(&self, ctx: usize) -> Option<&'static Context> {
         thread_local!(static LAST: Cell<Option<&'static Context>> = const { Cell::new(None) });
@@ -183,6 +190,19 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
     if done.is_err() {
         s.panicked(what);
     }
+}
+
+/// The active native renderer (`None` before installation).
+pub(super) fn renderer() -> Option<Arc<Renderer>> {
+    STATE.get().map(|s| s.r.clone())
+}
+
+/// Whether `list` is the open graphics list of a known engine context.
+pub(super) fn has_list(list: usize) -> bool {
+    let Some(s) = STATE.get().filter(|_| list != 0) else { return false };
+    let all = s.contexts.read().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: contexts of the engine's, which are there for good.
+    all.keys().copied().any(|ctx| unsafe { get::<usize>(ctx + GRAPHICS_BLOCK + block::LIST) } == list)
 }
 
 /// Runs `f` with the recorder of the context whose open list on the graphics queue is the engine's object `list`. `false`: there is none.
@@ -1028,6 +1048,23 @@ impl State {
             all.push(format!("PC renderer: {}", clock.line()));
         }
         all.extend(asked::lines());
+        all.extend(super::vrs::line().map(|line| format!("PC renderer: {line}")));
+        all.extend(super::halfrate::line().map(|line| format!("PC renderer: {line}")));
+        all.extend(super::halfrate::shadow_line().map(|line| format!("PC renderer: {line}")));
+        let (mip_budget, mip_jobs, mip_deferred) = crate::engine::textures::budget_counts();
+        if mip_jobs != 0 || mip_deferred != 0 {
+            all.push(format!("PC renderer: mip budget: budget_us={mip_budget} jobs={mip_jobs} deferred={mip_deferred}"));
+        }
+        all.extend(super::char_graph::line().map(|line| format!("PC renderer: {line}")));
+        all.extend(super::multidraw::line().map(|line| format!("PC renderer: {line}")));
+        let status_hook = STATUS_HOOK.load(Acquire);
+        if status_hook != 0 {
+            // SAFETY: registered as `fn() -> Option<String>` via `set_status_hook`.
+            let hook: fn() -> Option<String> = unsafe { std::mem::transmute(status_hook) };
+            if let Some(line) = hook() {
+                all.push(format!("PC renderer: {line}"));
+            }
+        }
         // SAFETY: the engine's image.
         all.extend(unsafe { beside::line(self.base) }.map(|line| format!("PC renderer: {line}")));
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {

@@ -325,6 +325,9 @@ pub fn run(
     }
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
+    crate::audio_cmd_ring::start(image.base());
+    crate::buffer_deadline::install(&hash, image.base())?;
+    crate::phone_exposure::install(&hash, image.base());
     if !native {
         crate::hooks::capacities(&hash, image.base());
     }
@@ -354,6 +357,17 @@ pub fn run(
         if let Err(why) = crate::native::install(&hash, image.base(), stream_budget.map(|mb| mb << 20)) {
             crate::native::without(&why)?;
         }
+        // Producer-only async compute context lending (3-context pool + 256-slot order ring).
+        // SAFETY: mapped title image, after subrender + native install, before any title thread starts.
+        unsafe { crate::async_lend::install(&image, &hash)? };
+        let lend_mask = crate::async_lend::enabled_mask();
+        tracing::info!(on = lend_mask != 0, mask = format_args!("{lend_mask:#x}"), "CAIPI_ASYNC_LEND");
+        if lend_mask != 0 {
+            // SAFETY: as above.
+            if let Err(e) = unsafe { crate::subrender::install_async_lend_seams(image.base(), true) } {
+                tracing::warn!("async_lend: native seams failed ({e})");
+            }
+        }
         if !crate::native::only_checks() {
             crate::discord::start();
         }
@@ -371,6 +385,12 @@ pub fn run(
         crate::hooks::wcheap_final(&hash, image.base());
     }
     dlss(&hash, &image)?;
+    let card_bytes = if native {
+        caipi_native::card_memory().max(caipi_gpu::adapter_memory())
+    } else {
+        caipi_gpu::adapter_memory()
+    };
+    crate::rt_bvh_pool::install(&hash, image.base(), card_bytes);
     if caipi_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = caipi_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = caipi_core::NATIVE_OUTPUT.get()
@@ -394,6 +414,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::auto_account_picker(&hash, image.base());
     // Input hooks: either the PC controls backend (`CAIPI_CONTROLS_BACKEND=pc`)
     // or Lote 13's default Caipi controls backend (`mapmouse` + `mousehook` + `vehicle`).
     let pc_controls = caipi_hle::modules::gameinput::is_pc_controls();
@@ -481,6 +502,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
+    crate::audio_cmd_ring::log_exit();
+    crate::mips::log_budget_summary();
     println!("title exited with {code}");
     Ok(())
 }
@@ -1220,6 +1243,26 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             None
         }
     }
+}
+
+/// Reads `N` baked code bytes from a verified readable executable section of `image`.
+pub(crate) fn read_baked_code<const N: usize>(
+    image: &caipi_loader::LoadedImage,
+    name: &str,
+    rva: u32,
+) -> Option<[u8; N]> {
+    let section = image.info().sections.iter().find(|section| section.name == name)?;
+    let end = rva.checked_sub(section.rva)?.checked_add(u32::try_from(N).ok()?)?;
+    if section.characteristics & 0xe000_0000 != 0x6000_0000
+        || end > section.virtual_size.min(section.file_size)
+        || rva.checked_add(N as u32)? > image.info().size_of_image
+    {
+        return None;
+    }
+    let address = image.base().checked_add(rva as usize)?;
+    // SAFETY: image retains the loader mapping and the entire span is in a
+    // verified readable executable section, before any title thread runs.
+    Some(unsafe { (address as *const [u8; N]).read() })
 }
 
 #[cfg(test)]

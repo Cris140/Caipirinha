@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -151,6 +151,99 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Custom window title from `CAIPI_WINDOW_TITLE`, stored as both NUL-terminated
+/// UTF-16 and ANSI bytes so top-level windows never flash the title's raw name
+/// (e.g. `"Americas"`) before the GPU host attaches.
+struct WindowTitles {
+    wide: Vec<u16>,
+    ansi: Vec<u8>,
+}
+
+fn encode_titles(text: &str) -> WindowTitles {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let mut ansi: Vec<u8> = text
+        .chars()
+        .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+        .collect();
+    ansi.push(0);
+    WindowTitles { wide, ansi }
+}
+
+fn configured_window_titles() -> Option<&'static WindowTitles> {
+    static CONFIGURED: OnceLock<Option<WindowTitles>> = OnceLock::new();
+    CONFIGURED
+        .get_or_init(|| {
+            let v = std::env::var("CAIPI_WINDOW_TITLE").ok()?;
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| encode_titles(trimmed))
+        })
+        .as_ref()
+}
+
+fn fallback_window_titles() -> &'static WindowTitles {
+    static FALLBACK: OnceLock<WindowTitles> = OnceLock::new();
+    FALLBACK.get_or_init(|| encode_titles("Caipirinha"))
+}
+
+/// True when a wide string equals `"Americas"` (case-insensitive).
+unsafe fn is_raw_title_w(name: PCWSTR) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    const RAW: &[u8] = b"americas";
+    for (i, &want) in RAW.iter().enumerate() {
+        let ch = unsafe { *name.add(i) };
+        if ch > 0x7F || (ch as u8).to_ascii_lowercase() != want {
+            return false;
+        }
+    }
+    unsafe { *name.add(RAW.len()) == 0 }
+}
+
+/// True when an ANSI string equals `"Americas"` (case-insensitive).
+unsafe fn is_raw_title_a(name: PCSTR) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    const RAW: &[u8] = b"americas";
+    for (i, &want) in RAW.iter().enumerate() {
+        let ch = unsafe { *name.add(i) };
+        if ch.to_ascii_lowercase() != want {
+            return false;
+        }
+    }
+    unsafe { *name.add(RAW.len()) == 0 }
+}
+
+/// Replaces `name` with `CAIPI_WINDOW_TITLE` (or `"Caipirinha"` if `name` is
+/// `"Americas"`) for top-level windows.
+unsafe fn resolve_title_w(top_level: bool, name: PCWSTR) -> PCWSTR {
+    if !top_level {
+        return name;
+    }
+    if let Some(t) = configured_window_titles() {
+        return t.wide.as_ptr();
+    }
+    if unsafe { is_raw_title_w(name) } {
+        return fallback_window_titles().wide.as_ptr();
+    }
+    name
+}
+
+unsafe fn resolve_title_a(top_level: bool, name: PCSTR) -> PCSTR {
+    if !top_level {
+        return name;
+    }
+    if let Some(t) = configured_window_titles() {
+        return t.ansi.as_ptr();
+    }
+    if unsafe { is_raw_title_a(name) } {
+        return fallback_window_titles().ansi.as_ptr();
+    }
+    name
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -166,7 +259,8 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size fitted and title branded).
+    let name = unsafe { resolve_title_w(parent.is_null(), name) };
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -192,7 +286,8 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size fitted and title branded).
+    let name = unsafe { resolve_title_a(parent.is_null(), name) };
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -200,6 +295,20 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+pub extern "system" fn SetWindowTextW(hwnd: HWND, text: PCWSTR) -> i32 {
+    // SAFETY: valid HWND and NUL-terminated UTF-16 string from the title.
+    let top_level = unsafe { wm::GetParent(hwnd).is_null() };
+    let text = unsafe { resolve_title_w(top_level, text) };
+    unsafe { wm::SetWindowTextW(hwnd, text) }
+}
+
+pub extern "system" fn SetWindowTextA(hwnd: HWND, text: PCSTR) -> i32 {
+    // SAFETY: valid HWND and NUL-terminated ANSI string from the title.
+    let top_level = unsafe { wm::GetParent(hwnd).is_null() };
+    let text = unsafe { resolve_title_a(top_level, text) };
+    unsafe { wm::SetWindowTextA(hwnd, text) }
 }
 
 /// A console title sizes its window to its render target (
@@ -520,6 +629,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &[
             "api-ms-win-core-psm-appnotify-*",
             "ext-ms-win-rtcore-ntuser-window-*",
+            "user32.dll",
         ],
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
@@ -528,6 +638,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(SetWindowTextW),
+            hle_export!(SetWindowTextA),
         ],
     }
 }

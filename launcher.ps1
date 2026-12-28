@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$DirectPlay
 )
 
@@ -17,7 +17,8 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.1"
+$LAUNCHER_VERSION   = "v2.2"
+$GITHUB_REPO        = "Cris140/Caipirinha"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"
 # ==============================================================================
@@ -376,8 +377,10 @@ function Get-AutoResolution($gpu, $screen) {
 # So o nativo tem o que falta aqui dito em texto; '' = pode usar.
 function Get-NativeObstacle($cfg, $gpu) {
     if (-not (Test-Path -LiteralPath $NativePack)) { return 'falta o arquivo Caipi\bin\native\render.pack (extraia o zip completo de novo)' }
-    if (-not $gpu.IsRtx) { return 'ele precisa de uma NVIDIA RTX (20, 30, 40 ou 50)' }
-    if ($gpu.VramGB -gt 0 -and $gpu.VramGB -le 4.5) { return "a placa tem so $($gpu.VramGB) GB de VRAM" }
+    $isGtx16 = ($gpu.Series -eq 'gtx16')
+    if (-not ($gpu.IsRtx -or $isGtx16)) { return 'ele precisa de uma NVIDIA RTX (20, 30, 40 ou 50) ou GTX 16 (1650/1660)' }
+    $minVram = if ($isGtx16) { 3.5 } else { 4.5 }
+    if ($gpu.VramGB -gt 0 -and $gpu.VramGB -le $minVram) { return "a placa tem so $($gpu.VramGB) GB de VRAM" }
     # O proprio jogo avisou, com este driver, que a placa nao serve (Update-NativeRefusal).
     $no = [string]$cfg.NativeRefused
     if ($no -and $no.StartsWith("$($gpu.DriverVersion)|")) { return $no.Substring($no.IndexOf('|') + 1) }
@@ -409,7 +412,7 @@ function Get-NativeThreads($cpu) {
     $t = [int]$cpu.Threads
     $relay = if ($t -ge 16) { '4/3500' } elseif ($t -ge 13) { '3/3500' } elseif ($t -ge 12) { '2' } elseif ($t -ge 8) { '1' } else { '0' }
     return [PSCustomObject]@{
-        Record = [math]::Min(8, [math]::Max(5, [int][math]::Floor($t / 2)))
+        Record = if ($t -ge 16) { 8 } elseif ($t -ge 12) { 7 } else { 5 }
         Relay  = $relay
         Ranks  = if ($t -gt 12) { '3' } else { '0' }
     }
@@ -5471,7 +5474,7 @@ function Update-NativeUI {
     } elseif ($cfg.ConsoleModel -eq 'potato') {
         Set-NativeStatus "O Modo Batata usa o modo traduzido" "Ele desliga o Ray Tracing, e isso só existe no modo traduzido. $first"
     } else {
-        $focus = if ($gpu.IsRtx) { '' } else { ' Esta versão foi feita com foco nas NVIDIA RTX.' }
+        $focus = if ($gpu.IsRtx -or $gpu.Series -eq 'gtx16') { '' } else { ' Esta versão foi feita com foco nas NVIDIA RTX e GTX 16 (Turing).' }
         Set-NativeStatus "Nesta placa o jogo usa o modo traduzido" "O renderizador nativo não pode ser usado aqui: $(Get-NativeObstacle $cfg $gpu).$focus $first" 'warn'
     }
 }
@@ -7448,5 +7451,317 @@ $BtnSaveOnly.Add_Click({
     }
 })
 
+# ==============================================================================
+# AUTO-ATUALIZADOR (GitHub Releases — funciona no zip pessoal e no publico)
+# ==============================================================================
+function ConvertTo-ComparableVersion([string]$Tag) {
+    $clean = ("$Tag" -replace '^[vV]', '').Trim()
+    if ($clean -notmatch '^\d+(\.\d+){0,3}$') { return $null }
+    $parts = $clean.Split('.')
+    while ($parts.Count -lt 3) { $parts += '0' }
+    try { return [version]($parts[0..([Math]::Min($parts.Count - 1, 3))] -join '.') } catch { return $null }
+}
+
+function Invoke-CaipiAutoUpdate($ReleaseInfo) {
+    if (-not $ReleaseInfo -or -not $ReleaseInfo.ZipUrl) { return }
+    if (Get-Process -Name 'caipi' -ErrorAction SilentlyContinue) {
+        [System.Windows.MessageBox]::Show(
+            "Feche o jogo antes de instalar a atualização $($ReleaseInfo.Tag).",
+            "Atualização do Caipirinha", "OK", "Warning"
+        ) | Out-Null
+        return
+    }
+
+    $tagSafe = ($ReleaseInfo.Tag -replace '[^A-Za-z0-9\._-]', '')
+    $workDir = Join-Path $env:TEMP ("Caipirinha-update-" + $tagSafe + "-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    $zipPath = Join-Path $workDir $ReleaseInfo.ZipName
+    $extDir  = Join-Path $workDir 'extracted'
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+    # Janela simples de progresso durante o download e extracao
+    $progXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Atualizando Caipirinha ($($ReleaseInfo.Tag))"
+        Width="440" Height="150" WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize" WindowStyle="ToolWindow"
+        Background="#171422" Foreground="#F3EEFF">
+  <StackPanel Margin="18">
+    <TextBlock Name="LblStep" Text="Baixando $($ReleaseInfo.ZipName)..." FontSize="13" FontWeight="SemiBold" Margin="0,0,0,10"/>
+    <ProgressBar Name="Bar" Height="16" Minimum="0" Maximum="100" Value="0" Foreground="#8B5CF6" Background="#2A243D"/>
+    <TextBlock Name="LblInfo" Text="Conectando ao GitHub..." FontSize="11.5" Foreground="#B5A9D6" Margin="0,8,0,0"/>
+  </StackPanel>
+</Window>
+"@
+    $progWin = [Windows.Markup.XamlReader]::Parse($progXaml)
+    $progWin.Owner = $window
+    $lblStep = $progWin.FindName('LblStep')
+    $bar     = $progWin.FindName('Bar')
+    $lblInfo = $progWin.FindName('LblInfo')
+
+    $script:UpdateErr = $null
+    $script:UpdateReady = $false
+
+    $progWin.Add_ContentRendered({
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+            param($ZipUrl, $ShaUrl, $ZipPath, $ExtDir, $State)
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $req = [Net.HttpWebRequest]::Create($ZipUrl)
+                $req.UserAgent = 'Caipirinha-Launcher-Updater'
+                $req.Timeout = 30000
+                $req.ReadWriteTimeout = 60000
+                $resp = $req.GetResponse()
+                $total = $resp.ContentLength
+                $inStream = $resp.GetResponseStream()
+                $outStream = [IO.File]::Create($ZipPath)
+                $buf = New-Object byte[] 65536
+                $readTotal = [int64]0
+                while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $outStream.Write($buf, 0, $n)
+                    $readTotal += $n
+                    if ($total -gt 0) {
+                        $State.Percent = [int]([Math]::Min(100, [Math]::Floor(($readTotal * 100.0) / $total)))
+                        $State.Info = ("{0:N1} MB / {1:N1} MB" -f ($readTotal / 1MB), ($total / 1MB))
+                    } else {
+                        $State.Info = ("{0:N1} MB baixados..." -f ($readTotal / 1MB))
+                    }
+                }
+                $outStream.Close()
+                $inStream.Close()
+                $resp.Close()
+
+                if ($ShaUrl) {
+                    $State.Step = 'Verificando integridade (SHA-256)...'
+                    $State.Info = 'Conferindo assinatura do arquivo baixado...'
+                    $wc = New-Object Net.WebClient
+                    $wc.Headers.Add('User-Agent', 'Caipirinha-Launcher-Updater')
+                    $shaText = $wc.DownloadString($ShaUrl).Trim()
+                    $expected = ($shaText -split '\s+')[0].Trim().ToUpperInvariant()
+                    $actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                    if ($expected -and ($actual -ne $expected)) {
+                        throw "SHA-256 diferente do esperado ($actual != $expected)."
+                    }
+                }
+
+                $State.Step = 'Extraindo arquivos da atualização...'
+                $State.Info = 'Preparando instalação (saves e configurações serão mantidos)...'
+                $State.Indeterminate = $true
+                New-Item -ItemType Directory -Force -Path $ExtDir | Out-Null
+                $seven = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+                if ($seven) {
+                    & $seven x -y "-o$ExtDir" $ZipPath | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "7-Zip retornou codigo $LASTEXITCODE ao extrair." }
+                } else {
+                    Add-Type -AssemblyName System.IO.Compression.FileSystem
+                    [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $ExtDir)
+                }
+                $State.Done = $true
+            } catch {
+                $State.Error = $_.Exception.Message
+                $State.Done = $true
+            }
+        }).AddArgument($ReleaseInfo.ZipUrl).AddArgument($ReleaseInfo.ShaUrl).AddArgument($zipPath).AddArgument($extDir)
+
+        $state = [hashtable]::Synchronized(@{
+            Step = "Baixando $($ReleaseInfo.ZipName)..."
+            Info = 'Iniciando download...'
+            Percent = 0
+            Indeterminate = $false
+            Done = $false
+            Error = $null
+        })
+        [void]$ps.AddArgument($state)
+        $async = $ps.BeginInvoke()
+
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(150)
+        $script:UpdDl = @{
+            Timer = $timer; Ps = $ps; Rs = $rs; Async = $async; State = $state
+            ProgWin = $progWin; LblStep = $lblStep; LblInfo = $lblInfo; Bar = $bar
+        }
+        $timer.Add_Tick({
+            $ctx = $script:UpdDl
+            if (-not $ctx) { return }
+            $st = $ctx.State
+            $ctx.LblStep.Text = $st.Step
+            $ctx.LblInfo.Text = $st.Info
+            $ctx.Bar.IsIndeterminate = [bool]$st.Indeterminate
+            if (-not $st.Indeterminate) { $ctx.Bar.Value = [double]$st.Percent }
+            if ($st.Done) {
+                $ctx.Timer.Stop()
+                try { $ctx.Ps.EndInvoke($ctx.Async) } catch {}
+                try { $ctx.Ps.Dispose(); $ctx.Rs.Close(); $ctx.Rs.Dispose() } catch {}
+                $script:UpdateErr = $st.Error
+                $script:UpdateReady = (-not $st.Error)
+                $w = $ctx.ProgWin
+                $script:UpdDl = $null
+                $w.Close()
+            }
+        })
+        $timer.Start()
+    }.GetNewClosure())
+
+    $progWin.ShowDialog() | Out-Null
+
+    if (-not $script:UpdateReady) {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        [System.Windows.MessageBox]::Show(
+            "Não foi possível concluir a atualização:`n$($script:UpdateErr)",
+            "Atualização do Caipirinha", "OK", "Error"
+        ) | Out-Null
+        return
+    }
+
+    # Localiza o conteudo extraido (layout do montar-zip: raiz tem Launcher.exe + pasta Caipirinha\)
+    $srcAppDir = Join-Path $extDir 'Caipirinha'
+    $srcTopDir = $extDir
+    if (-not (Test-Path -LiteralPath (Join-Path $srcAppDir 'launcher.ps1'))) {
+        $found = Get-ChildItem -LiteralPath $extDir -Filter 'launcher.ps1' -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $found) {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            [System.Windows.MessageBox]::Show("Estrutura do pacote de atualização não reconhecida.", "Atualização do Caipirinha", "OK", "Error") | Out-Null
+            return
+        }
+        $srcAppDir = $found.DirectoryName
+        $srcTopDir = Split-Path $srcAppDir -Parent
+    }
+
+    $parentDir = Split-Path $LauncherRoot -Parent
+    $relaunchExe = Get-LauncherExe
+    $topTargetDir = if ($relaunchExe) { Split-Path $relaunchExe -Parent } elseif ($parentDir -and (Test-Path -LiteralPath (Join-Path $parentDir 'Launcher.exe'))) { $parentDir } else { $LauncherRoot }
+    if (-not $relaunchExe) { $relaunchExe = Join-Path $topTargetDir 'Launcher.exe' }
+
+    # Script auxiliar aplica a copia assim que este launcher encerrar, preservando saves, configs, cache e discord-id.txt
+    $applyScript = Join-Path $workDir 'apply-update.ps1'
+    $applyCode = @'
+param([int]$WaitPid, [string]$SrcApp, [string]$DstApp, [string]$SrcTop, [string]$DstTop, [string]$Relaunch, [string]$WorkDir)
+$ErrorActionPreference = 'SilentlyContinue'
+for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 300
+& robocopy.exe $SrcApp $DstApp /E /R:4 /W:1 /NFL /NDL /NJH /NJS /NP /XF launcher-config.json discord-id.txt controls.ini /XD data cache logs mods pgo-data | Out-Null
+foreach ($topFile in @('Launcher.exe', 'LEIA-ME.txt')) {
+    $sf = Join-Path $SrcTop $topFile
+    if (Test-Path -LiteralPath $sf) {
+        Copy-Item -LiteralPath $sf -Destination (Join-Path $DstTop $topFile) -Force
+    }
+}
+if (Test-Path -LiteralPath $Relaunch) {
+    Start-Process -FilePath $Relaunch -WorkingDirectory (Split-Path $Relaunch -Parent)
+} else {
+    $psScript = Join-Path $DstApp 'launcher.ps1'
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-STA','-File',$psScript) -WorkingDirectory $DstApp
+}
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+'@
+    [IO.File]::WriteAllText($applyScript, $applyCode, [Text.UTF8Encoding]::new($false))
+
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $applyScript,
+        '-WaitPid', $PID,
+        '-SrcApp', $srcAppDir,
+        '-DstApp', $LauncherRoot,
+        '-SrcTop', $srcTopDir,
+        '-DstTop', $topTargetDir,
+        '-Relaunch', $relaunchExe,
+        '-WorkDir', $workDir
+    ) | Out-Null
+
+    $window.Close()
+}
+
+function Start-BackgroundUpdateCheck {
+    if ($DirectPlay -or -not $GITHUB_REPO) { return }
+    $localVer = ConvertTo-ComparableVersion $LAUNCHER_VERSION
+    if (-not $localVer) { return }
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $result = [hashtable]::Synchronized(@{ Done = $false; Release = $null })
+
+    [void]$ps.AddScript({
+        param($Repo, $LocalTag, $Out)
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $req = [Net.HttpWebRequest]::Create("https://api.github.com/repos/$Repo/releases/latest")
+            $req.UserAgent = "Caipirinha-Launcher/$LocalTag"
+            $req.Accept = 'application/vnd.github+json'
+            $req.Timeout = 5000
+            $req.ReadWriteTimeout = 5000
+            $resp = $req.GetResponse()
+            $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+            $json = $sr.ReadToEnd()
+            $sr.Close(); $resp.Close()
+            $rel = $json | ConvertFrom-Json
+            if ($rel -and $rel.tag_name) {
+                $zip = $rel.assets | Where-Object { $_.name -match '^Caipirinha-v[\d\.]+\.zip$' } | Select-Object -First 1
+                if (-not $zip) {
+                    $zip = $rel.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch 'pessoal' } | Select-Object -First 1
+                }
+                if ($zip) {
+                    $sha = $rel.assets | Where-Object { $_.name -eq ($zip.name + '.sha256') } | Select-Object -First 1
+                    $Out.Release = @{
+                        Tag     = [string]$rel.tag_name
+                        Name    = [string]$rel.name
+                        Body    = [string]$rel.body
+                        ZipName = [string]$zip.name
+                        ZipUrl  = [string]$zip.browser_download_url
+                        ShaUrl  = if ($sha) { [string]$sha.browser_download_url } else { '' }
+                    }
+                }
+            }
+        } catch {
+            # Offline ou limite de API: ignora silenciosamente
+        } finally {
+            $Out.Done = $true
+        }
+    }).AddArgument($GITHUB_REPO).AddArgument($LAUNCHER_VERSION).AddArgument($result)
+
+    $async = $ps.BeginInvoke()
+    $updTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $updTimer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $script:UpdCheck = @{
+        Timer = $updTimer; Ps = $ps; Rs = $rs; Async = $async; Result = $result; LocalVer = $localVer
+    }
+    $updTimer.Add_Tick({
+        $ctx = $script:UpdCheck
+        if (-not $ctx -or -not $ctx.Result.Done) { return }
+        $ctx.Timer.Stop()
+        try { $ctx.Ps.EndInvoke($ctx.Async) } catch {}
+        try { $ctx.Ps.Dispose(); $ctx.Rs.Close(); $ctx.Rs.Dispose() } catch {}
+        $rel = $ctx.Result.Release
+        $lv = $ctx.LocalVer
+        $script:UpdCheck = $null
+        if (-not $rel) { return }
+        $remoteVer = ConvertTo-ComparableVersion $rel.Tag
+        if (-not $remoteVer -or $remoteVer -le $lv) { return }
+
+        Set-FooterStatus "Nova versão disponível: $($rel.Tag) (atual: $LAUNCHER_VERSION)." 'info'
+        $notes = if ($rel.Body) {
+            $trimmed = $rel.Body.Trim()
+            if ($trimmed.Length -gt 500) { $trimmed.Substring(0, 500) + '...' } else { $trimmed }
+        } else { '' }
+        $msg = "Uma nova versão do Caipirinha está disponível: $($rel.Tag) (você está na $LAUNCHER_VERSION).`n`n" +
+               "Seus saves, configurações, controles, cache de pipelines e Discord serão preservados.`n"
+        if ($notes) { $msg += "`nNovidades:`n$notes`n" }
+        $msg += "`nDeseja baixar e atualizar agora?"
+        $ans = [System.Windows.MessageBox]::Show($window, $msg, "Atualização disponível — Caipirinha $($rel.Tag)", "YesNo", "Information")
+        if ($ans -eq [System.Windows.MessageBoxResult]::Yes) {
+            Invoke-CaipiAutoUpdate $rel
+        }
+    })
+    $updTimer.Start()
+}
+
 $window.Add_SourceInitialized({ Set-WindowTaskbarIdentity $window })
+$window.Add_ContentRendered({ Start-BackgroundUpdateCheck })
 $window.ShowDialog() | Out-Null

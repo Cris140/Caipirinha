@@ -19,6 +19,8 @@ pub enum Source {
     /// without the flag needs the word without them, so the two read copies of the table of their own when a view has a shift.
     Table { slot: u8, packed: bool },
     Zero,
+    /// Constant 1 (used for `CAIPI_SUN_LEAF_SHADOWS` in raw sun shadow traces).
+    One,
     /// The quad mask of the draw as the program wants it.
     QuadMask,
     /// Two bits for each promoted raw view: its byte shift behind a multiple of 16, divided by four.

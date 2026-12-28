@@ -12,7 +12,7 @@
 //! and it is right for every case. It costs this card 1 us, and no less with fewer stages. What does count is that a texture's barrier says
 //! exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a half
 //! (measured in `barriers_cost.rs`), and there are some hundred in a frame.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -47,18 +47,19 @@ impl Layout {
     }
 
     /// Who does something with a texture in this layout, and what.
-    fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    fn uses(self, _narrow: bool, compute: bool) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        let shading = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
         match self {
-            // (Read by anybody, and copied from and into.)
+            // (Read by anybody, copied from/into, or handed across queues.)
             Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
-                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
+                D3D12_BARRIER_SYNC(shading.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             ),
             Layout::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
             Layout::Depth => (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE),
             Layout::DepthRead => (
-                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | shading.0),
                 D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0),
             ),
         }
@@ -149,6 +150,8 @@ struct State {
     want: Box<[Layout]>,
     /// The list being recorded may write it.
     wrote: bool,
+    /// For a depth texture with twins: the twin already holds the same texels as the depth texture in this list.
+    twin_alike: bool,
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -179,6 +182,8 @@ struct Change {
     to: Layout,
     /// `None`: all of it.
     range: Option<Range>,
+    /// Depth->twin copy can be skipped because the twin already holds the same texels.
+    skip_copy_in: bool,
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -212,9 +217,15 @@ impl Pending {
     }
 }
 
+/// `CAIPI_PC_TWIN_ALIKE=0` disables skipping redundant depth->twin copies within a list.
+fn twin_alike_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CAIPI_PC_TWIN_ALIKE").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
-    let ((before, wrote), (after, does)) = (from.uses(), to.uses());
+fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>, narrow: bool, compute: bool) -> D3D12_TEXTURE_BARRIER {
+    let ((before, wrote), (after, does)) = (from.uses(narrow, compute), to.uses(narrow, compute));
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
@@ -240,17 +251,17 @@ pub(crate) mod done {
 }
 
 /// One call's barriers: everything written by these ([`done`]) is seen, and these layouts change.
-fn put(list: List, memory: u8, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+fn put(list: List, memory: u8, textures: &[D3D12_TEXTURE_BARRIER], narrow: bool, compute: bool) -> bool {
     if memory == 0 && textures.is_empty() {
         return false;
     }
     // SAFETY: the textures are in the tracker's states, and stay until the card is through.
-    unsafe { list.with(textures, move |l, textures| put_in(l, memory, textures)) };
+    unsafe { list.with(textures, move |l, textures| put_in(l, memory, textures, narrow, compute)) };
     true
 }
 
 /// One of the two is there.
-fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTURE_BARRIER]) {
+fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTURE_BARRIER], _narrow: bool, compute: bool) {
     let after = |before, wrote| D3D12_GLOBAL_BARRIER {
         SyncBefore: before,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -261,15 +272,20 @@ fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTU
         ([after(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON); 2], 1)
     } else {
         // (What only read is waited for too: that is the first half. The second says whose caches matter. Targets and depth change their layouts.)
-        let draws = if memory & done::DRAWS != 0 { D3D12_BARRIER_SYNC_DRAW.0 } else { 0 };
+        let draws = if !compute && memory & done::DRAWS != 0 { D3D12_BARRIER_SYNC_DRAW.0 } else { 0 };
         let dispatches = if memory & done::DISPATCHES != 0 { D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 } else { 0 };
         let shaders = after(D3D12_BARRIER_SYNC(draws | dispatches), D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         let copies = after(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
-        match (memory & (done::DRAWS | done::DISPATCHES) != 0, memory & done::COPIES != 0) {
+        match (draws | dispatches != 0, memory & done::COPIES != 0) {
             (true, both) => ([shaders, copies], 1 + u32::from(both)),
-            (false, _) => ([copies; 2], 1),
+            (false, true) => ([copies; 2], 1),
+            (false, false) => ([after(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS); 2], 0),
         }
     };
+    let has_global = memory != 0 && n != 0;
+    if !has_global && textures.is_empty() {
+        return;
+    }
     let groups = [
         D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: n, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() } },
         D3D12_BARRIER_GROUP {
@@ -279,7 +295,7 @@ fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTU
         },
     ];
     // SAFETY: the arrays live for the call.
-    unsafe { list.Barrier(&groups[usize::from(memory == 0)..1 + usize::from(!textures.is_empty())]) };
+    unsafe { list.Barrier(&groups[usize::from(!has_global)..1 + usize::from(!textures.is_empty())]) };
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -302,9 +318,14 @@ fn hand_over(list: List, c: &Change) {
 }
 
 impl Change {
-    /// It hands the texels to the twins or back.
+    /// It hands the texels to the twins or back (with a real copy).
     fn hands_over(&self) -> bool {
-        self.twins[0] != 0 && (self.from == Layout::Written) != (self.to == Layout::Written)
+        self.twins[0] != 0 && (self.from == Layout::Written) != (self.to == Layout::Written) && !self.skip_copy_in
+    }
+
+    /// It moves a twin without copying (depth->twin skipped because both hold the same texels).
+    fn twin_only(&self) -> bool {
+        self.twins[0] != 0 && self.from != Layout::Written && self.to == Layout::Written && self.skip_copy_in
     }
 
     /// The part it is of, of a texture with twins.
@@ -314,10 +335,10 @@ impl Change {
     }
 
     /// The barriers of the twins for its part.
-    fn of_twins(&self, from: Layout, to: Layout) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
+    fn of_twins(&self, from: Layout, to: Layout, narrow: bool, compute: bool) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r })))
+            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r }), narrow, compute))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -354,61 +375,108 @@ pub(crate) struct Tracker {
     /// What was recorded since the last barrier for all of memory ([`done`]), and whether only that is waited for (`CAIPI_PC_WAITS`).
     done: u8,
     pub(crate) narrow: bool,
+    pub(crate) compute: bool,
     pub(crate) counts: Counts,
+    /// Reused scratch vectors for [`Self::emit_all`] and [`Self::bind`] to avoid per-barrier/per-bind heap allocations.
+    before_buf: Vec<D3D12_TEXTURE_BARRIER>,
+    after_buf: Vec<D3D12_TEXTURE_BARRIER>,
+    prev_bound: Vec<Bound>,
 }
 
 impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
-        let [mips, slices, _] = shape(&state.tex);
-        let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
-        let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+    /// Returns whether every subresource in `range` transitioned out of [`Layout::Written`] to [`Layout::Home`].
+    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) -> bool {
+        Self::turn_inner(pending, memory, &state.tex, &mut state.now, &mut state.wrote, &mut state.twin_alike, range, to)
+    }
+
+    /// Transitions `range` back to `state.want` without cloning `state.want`.
+    fn turn_want(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range) -> bool {
+        let want = &*state.want;
+        Self::turn_inner(pending, memory, &state.tex, &mut state.now, &mut state.wrote, &mut state.twin_alike, range, |i| want[i])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn turn_inner(
+        pending: &mut Pending,
+        memory: &mut bool,
+        tex: &Tex,
+        now: &mut [Layout],
+        wrote: &mut bool,
+        twin_alike: &mut bool,
+        range: Range,
+        to: impl Fn(usize) -> Layout,
+    ) -> bool {
+        let [mips, slices, _] = shape(tex);
+        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+        let twins = tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        let has_twins = twins[0] != 0;
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
-        let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
-        let (from, target) = (state.now[first], to(first));
-        let alike = each.all(|i| state.now[i] == from && to(i) == target);
+        let Some(first) = each.next() else { return false };
+        *wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+        let (from, target) = (now[first], to(first));
+        let alike = each.all(|i| now[i] == from && to(i) == target);
+        let whole = range == Range::whole(tex);
         if alike {
             if from != target {
-                let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
-                range.each(mips, slices).for_each(|i| state.now[i] = target);
+                let skip_copy_in = has_twins && whole && from != Layout::Written && target == Layout::Written && *twin_alike && twin_alike_on();
+                if has_twins {
+                    if from == Layout::Written && target == Layout::Home && whole {
+                        *twin_alike = true;
+                    } else if matches!(target, Layout::Depth | Layout::Written) {
+                        *twin_alike = false;
+                    }
+                }
+                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range), skip_copy_in });
+                range.each(mips, slices).for_each(|i| now[i] = target);
+                return from == Layout::Written && target == Layout::Home;
             }
-            return;
+            return false;
+        }
+        let mut all_from_written = true;
+        if has_twins {
+            *twin_alike = false;
         }
         for i in range.each(mips, slices) {
-            let (from, to) = (state.now[i], to(i));
+            let (from, to) = (now[i], to(i));
+            if from != Layout::Written || to != Layout::Home {
+                all_from_written = false;
+            }
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
-                state.now[i] = to;
+                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)), skip_copy_in: false });
+                now[i] = to;
             }
         }
+        all_from_written
     }
 
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
+            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, twin_alike: false }
         })
     }
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
-    pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
+    /// Returns whether every subresource in `range` transitioned out of [`Layout::Written`] to [`Layout::Home`].
+    pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) -> bool {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
-            return;
+            return false;
         }
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
+        let mut transitioned = false;
         if now {
-            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
+            transitioned = Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
+        transitioned
     }
 
     /// What was written before is seen by what comes.
@@ -430,11 +498,15 @@ impl Tracker {
         }
         if !same {
             // What is no target any more goes back; what stays one keeps its layout.
-            let before = std::mem::take(&mut self.bound);
+            let mut before = std::mem::take(&mut self.prev_bound);
+            before.clear();
+            std::mem::swap(&mut self.bound, &mut before);
             for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
                 self.back(b);
             }
-            self.bound = targets.to_vec();
+            before.clear();
+            self.prev_bound = before;
+            self.bound.extend_from_slice(targets);
         }
         for b in targets {
             self.entry(&b.tex);
@@ -455,8 +527,7 @@ impl Tracker {
 
     fn back(&mut self, b: &Bound) {
         if let Some(state) = self.states.get_mut(&b.tex.id) {
-            let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |i| want[i]);
+            Self::turn_want(&mut self.pending, &mut self.memory, state, b.range);
         }
     }
 
@@ -470,8 +541,7 @@ impl Tracker {
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |i| want[i]);
+            Self::turn_want(&mut self.pending, &mut self.memory, state, range);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -480,6 +550,9 @@ impl Tracker {
 
     /// The list being recorded copies something into the texture.
     pub(crate) fn wrote(&mut self, tex: &Arc<Tex>) {
+        if let Some(state) = self.states.get_mut(&tex.id) {
+            state.twin_alike = false;
+        }
         if tex.in_place.is_some() {
             self.entry(tex).wrote = true;
         }
@@ -501,10 +574,11 @@ impl Tracker {
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
+            state.twin_alike = false;
             if state.want.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
-                let (whole, want) = (Range::whole(&state.tex), state.want.clone());
-                Self::turn(&mut self.pending, &mut self.memory, state, whole, |i| want[i]);
+                let whole = Range::whole(&state.tex);
+                Self::turn_want(&mut self.pending, &mut self.memory, state, whole);
             }
         }
     }
@@ -551,6 +625,12 @@ impl Tracker {
         self.emit_for(list, done::ANYTHING);
     }
 
+    /// Whether any texture transition or memory barrier is waiting to be emitted.
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.changes.is_empty() || self.memory
+    }
+
     /// The same, where nothing but `next` ([`done`]) is recorded until this is called again.
     pub(crate) fn emit_for(&mut self, list: impl Into<List>, next: u8) {
         if !self.pending.changes.is_empty() || self.memory {
@@ -574,38 +654,59 @@ impl Tracker {
         (self.why, self.since) = (0, 0);
         let mut starts = std::mem::take(&mut self.pending.before);
         starts.push(self.pending.batch);
+        let (narrow, compute) = (self.narrow, self.compute);
+        let (mut before, mut after) = (std::mem::take(&mut self.before_buf), std::mem::take(&mut self.after_buf));
         for (n, &from) in starts.iter().enumerate() {
             let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
-            let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
+            before.clear();
+            after.clear();
             for c in of {
+                if c.twin_only() {
+                    if c.from != Layout::Home {
+                        before.push(barrier(c.resource, c.from, Layout::Home, c.range, narrow, compute));
+                    }
+                    before.extend(c.of_twins(Layout::Home, Layout::Written, narrow, compute));
+                    continue;
+                }
                 if !c.hands_over() {
-                    before.push(barrier(c.resource, c.from, c.to, c.range));
+                    before.push(barrier(c.resource, c.from, c.to, c.range, narrow, compute));
                     continue;
                 }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
-                        before.extend(c.of_twins(Layout::Written, Layout::Home));
+                        before.extend(c.of_twins(Layout::Written, Layout::Home, narrow, compute));
                         if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                            after.push(barrier(c.resource, Layout::Home, to, c.range, narrow, compute));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            before.push(barrier(c.resource, from, Layout::Home, c.range));
+                            before.push(barrier(c.resource, from, Layout::Home, c.range, narrow, compute));
                         }
-                        after.extend(c.of_twins(Layout::Home, Layout::Written));
+                        after.extend(c.of_twins(Layout::Home, Layout::Written, narrow, compute));
                     }
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, if hands != 0 { done::ANYTHING } else if n == 0 { memory } else { 0 }, &before));
+            let mem_before = if hands != 0 {
+                if narrow { memory | done::COPIES } else { done::ANYTHING }
+            } else if n == 0 {
+                memory
+            } else {
+                0
+            };
+            self.counts.emitted += u64::from(put(list, mem_before, &before, narrow, compute));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, done::ANYTHING, &after));
+                let mem_after = if narrow { done::COPIES } else { done::ANYTHING };
+                self.counts.emitted += u64::from(put(list, mem_after, &after, narrow, compute));
             }
         }
+        before.clear();
+        after.clear();
+        (self.before_buf, self.after_buf) = (before, after);
         self.counts.textures += changes.len() as u64;
         // (Their memory is for the next ones.)
         changes.clear();

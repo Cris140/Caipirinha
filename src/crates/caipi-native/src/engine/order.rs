@@ -135,6 +135,8 @@ impl Tally {
 struct State {
     ring: &'static PhaseRing,
     names: &'static [(u32, &'static str)],
+    /// Offset of the phase's u32 ID in its record (`hooks.render_phases.id`).
+    phase_id: usize,
     /// The engine's function that locks the ring, and its count of recording threads.
     lock: usize,
     threads: usize,
@@ -165,6 +167,15 @@ static STATE: OnceLock<State> = OnceLock::new();
 static RECORD: AtomicUsize = AtomicUsize::new(0);
 static MADE: AtomicUsize = AtomicUsize::new(0);
 static SYNC: AtomicUsize = AtomicUsize::new(0);
+/// Optional post-pick hook invoked while holding the ring lock (`fn(usize) -> bool`).
+/// Returns `true` if the hook changed the ring head or temporarily released the lock.
+static ON_POP: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers an optional hook run inside `lock_to_take` after `State::take`, while the
+/// calling worker still holds the subrender queue mutex.
+pub(crate) fn set_pop_hook(hook: fn(usize) -> bool) {
+    ON_POP.store(hook as usize, Release);
+}
 
 /// A job that waits.
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,10 +250,11 @@ pub(crate) fn raise() -> Option<i32> {
 }
 
 impl State {
-    fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool) -> State {
+    fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], phase_id: usize, lock: usize, threads: usize, on: bool) -> State {
         State {
             ring,
             names,
+            phase_id,
             lock,
             threads,
             on,
@@ -272,6 +284,7 @@ impl State {
 
     /// The first job of another frame is queued: all of the one before are done.
     fn begins(&self) {
+        crate::render::halfrate::on_frame_begin();
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
         let were_behind = self.were_behind.swap(0, Relaxed);
@@ -341,6 +354,31 @@ impl State {
             let kind = kind(job(0));
             self.kinds.get(kind)?.taken.store(now, Relaxed);
             Some(Took { kind, ahead: chosen > 0 })
+        }
+    }
+
+    /// Reads the current ring head without reordering (used when an external pop hook replaced head or dropped/re-locked the mutex).
+    ///
+    /// # Safety
+    /// The engine's ring, locked by the calling thread, and its jobs.
+    unsafe fn peek_head(&self, ring: usize) -> Option<Took> {
+        let r = self.ring;
+        let now = self.now();
+        // SAFETY: by contract.
+        unsafe {
+            let count = ((ring + r.count_at) as *const u32).read_volatile() as usize;
+            let read = ((ring + r.read_at) as *const u32).read_volatile() as usize;
+            if !(1..=r.len).contains(&count) || read >= r.len {
+                return None;
+            }
+            let slots = (ring - r.slots_before) as *mut usize;
+            let head = slots.add((read + 1) % r.len).read();
+            if head == 0 {
+                return None;
+            }
+            let kind = ((head + r.task_id) as *const u32).read() as usize;
+            self.kinds.get(kind)?.taken.store(now, Relaxed);
+            Some(Took { kind, ahead: false })
         }
     }
 
@@ -426,6 +464,7 @@ pub(crate) fn line() -> Option<String> {
 
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.
 extern "system" fn made(job: usize, record: usize, number: u32, index: u32, count: u32) {
+    super::char_graph::claim_record(record);
     // SAFETY: the function this stands in for, with its arguments.
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32, u32)>(MADE.load(Acquire))(job, record, number, index, count) };
     if let Some(s) = STATE.get() {
@@ -453,16 +492,43 @@ extern "system" fn lock_to_take(ring: usize) -> usize {
     // SAFETY: the function the call was to, with its argument.
     let answer = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(s.lock)(ring) };
     // SAFETY: the engine's ring, locked now.
-    TOOK.set(unsafe { s.take(ring) });
+    let mut took = unsafe { s.take(ring) };
+    let hook = ON_POP.load(Acquire);
+    if hook != 0 {
+        // SAFETY: registered as `fn(usize) -> bool` via `set_pop_hook`.
+        let hook: fn(usize) -> bool = unsafe { std::mem::transmute(hook) };
+        if hook(ring) {
+            if let Some(prev) = took.take()
+                && prev.ahead
+            {
+                s.ahead.fetch_sub(1, Relaxed);
+            }
+            // SAFETY: ring is locked again on return from `hook`.
+            took = unsafe { s.peek_head(ring) };
+        }
+    }
+    TOOK.set(took);
     answer
 }
 
 /// In place of the engine's call of a job.
 extern "system" fn record(what: usize) -> u64 {
+    struct PhaseGuard(crate::render::halfrate::PhaseSnap);
+    impl Drop for PhaseGuard {
+        fn drop(&mut self) {
+            crate::render::halfrate::leave_phase(self.0);
+        }
+    }
+    let state = STATE.get();
+    let _phase = state.map(|s| {
+        // SAFETY: the title's record of the phase, which it is about to read.
+        let id = unsafe { ((what + s.phase_id) as *const u32).read_unaligned() };
+        PhaseGuard(crate::render::halfrate::enter_phase(id))
+    });
     // SAFETY: the function this stands in for, with its argument.
     let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
     // (The render thread has some of its own, which never were in the ring.)
-    match (STATE.get(), TOOK.take()) {
+    match (state, TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),
         _ => engines(),
     }
@@ -477,7 +543,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let on = std::env::var("CAIPI_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on));
+    let _ = STATE.set(State::new(ring, phases.names, phases.id, lock, base + ring.threads, on));
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -608,7 +674,7 @@ mod tests {
         fn new(read: u32, on: bool) -> Ring {
             let phases = super::super::places().unwrap().render_phases.as_ref().unwrap();
             let threads = Box::leak(Box::new(8u32));
-            let state = State::new(&RING, phases.names, 0, std::ptr::from_ref(threads) as usize, on);
+            let state = State::new(&RING, phases.names, phases.id, 0, std::ptr::from_ref(threads) as usize, on);
             let mut ring = Ring { words: vec![0; RING.len + 8], jobs: Vec::new(), state };
             ring.set(RING.read_at, read);
             ring
@@ -703,8 +769,6 @@ mod tests {
     fn a_job_goes_before_others_only_while_it_is_recorded() {
         // SAFETY: the thread's own.
         let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
-        // (With the threads as the engine has them; what the ways add to that is the next one's.)
-        ranks::WAY.set(Some(0));
         let mut ring = Ring::new(0, true);
         ring.takes(&[(1, LONG), (2, LONG - 1)]);
         let own = rank();

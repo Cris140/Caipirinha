@@ -108,6 +108,7 @@ impl Recorder {
             if from.is_empty() || !self.shared().rays.on() || !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.barriers();
             let r = self.shared();
             let list = self.list();
@@ -129,29 +130,43 @@ impl Recorder {
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            rays::barrier(&list);
+            rays::barrier(&list, self.compute_queue);
             self.tracker.memory();
             self.worked = true;
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it.
+    /// The structure an entry of a table names, together with its pool offset (`beside`). One that was never built is one with nothing in it.
+    /// Uses a per-recorder generation-stamped cache so hot RT draws/dispatches in `lighting` avoid global Mutex contention.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+    pub(super) unsafe fn structure_and_beside(&mut self, n: usize, i: usize, entry: u32) -> (u64, Option<u64>) {
         let r = self.shared();
         // SAFETY: the caller's.
-        match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => at,
-            // (Nothing is shown there, or nobody built it.)
-            other => {
-                if let Some(at) = other
-                    && r.rays.on()
-                {
+        let Some(at) = (unsafe { self.structure_named(n, i, entry) }) else {
+            return (r.rays.nothing, None);
+        };
+        let epoch = r.rays.generation();
+        if self.rays_gen != epoch {
+            self.rays_cache.clear();
+            self.rays_gen = epoch;
+        }
+        if let Some(&cached) = self.rays_cache.get(&at) {
+            return match cached {
+                Some(beside) => (at, beside),
+                None => (r.rays.nothing, None),
+            };
+        }
+        let looked = r.rays.lookup(at);
+        self.rays_cache.insert(at, looked);
+        match looked {
+            Some(beside) => (at, beside),
+            None => {
+                if r.rays.on() {
                     r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
                 }
-                r.rays.nothing
+                (r.rays.nothing, None)
             }
         }
     }
@@ -175,6 +190,7 @@ impl Recorder {
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
@@ -217,6 +233,7 @@ impl Recorder {
             if !listing::rays() || !self.begin() {
                 return;
             }
+            self.flush_batch();
             self.barriers();
             let (list, r) = (self.list(), self.shared());
             self.tracker.memory();
@@ -257,7 +274,53 @@ impl Recorder {
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
-        let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let frame = all.now_frame();
+        let mut again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        if !top {
+            if again {
+                if frame >= 60 {
+                    let every = rays::update_every();
+                    if every > 1 && (frame.wrapping_add(job.to >> 8)) % every != 0 {
+                        all.counts.skipped_refits.fetch_add(1, Relaxed);
+                        return Ok(());
+                    }
+                }
+                all.note_blas_refit();
+            } else {
+                all.invalidate_tlas_for(job.to);
+            }
+        }
+        let mut tlas_descs: Option<Vec<[u32; 16]>> = None;
+        if top && !again && frame >= 60 && job.of.count != 0 && job.of.count <= 131_072 {
+            let every = rays::tlas_every();
+            let want_cull = rays::instance_cull() > 0.0 && all.camera_eye().is_some();
+            if every > 1 || want_cull {
+                let mut descs = vec![[0u32; 16]; job.of.count as usize];
+                let addr = r.space.title_address(job.of.at);
+                // SAFETY: `descs` holds `count * 64` plain bytes; `space.read` bounds-checks the title memory.
+                if unsafe { r.space.read(addr, descs.as_mut_ptr().cast(), 64 * u64::from(job.of.count)) } {
+                    if every > 1 {
+                        if before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && b.count == job.of.count) {
+                            match all.plan_tlas(job.to, job.of.wanted(), job.of.count, &descs, frame, every) {
+                                rays::TlasPlan::Skip => {
+                                    all.counts.tlas_skipped.fetch_add(1, Relaxed);
+                                    return Ok(());
+                                }
+                                rays::TlasPlan::Update => again = true,
+                                rays::TlasPlan::Build => {}
+                            }
+                        } else {
+                            let _ = all.plan_tlas(job.to, job.of.wanted(), job.of.count, &descs, frame, every);
+                        }
+                    }
+                    tlas_descs = Some(descs);
+                } else {
+                    all.invalidate_tlas_for(job.to);
+                }
+            }
+        } else if top {
+            all.invalidate_tlas_for(job.to);
+        }
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
         if !again && sizes[0] > room {
@@ -297,8 +360,12 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), count: job.of.count };
+        let (place, reused) = all.built_reused(job.to, is, kept, top);
+        let skip_pos = !top && again && reused && frame >= 60 && rays::skip_refit_pos();
+        if skip_pos && place != NOWHERE {
+            all.counts.skipped_positions.fetch_add(1, Relaxed);
+        }
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -336,7 +403,7 @@ impl Recorder {
                 r.views.tables.va + at
             };
             build.geometries.push(g.for_card([moved, numbers_at, corners_at]));
-            if place != NOWHERE {
+            if place != NOWHERE && !skip_pos {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
                 let mut words: Vec<u32> = rows.iter().map(|f| f.to_bits()).collect();
@@ -345,14 +412,41 @@ impl Recorder {
                 words.extend([g.number_bytes(), numbers_from, place, triangles]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.saturating_mul(3).div_ceil(THREADS).max(1) });
             }
             first += g.triangles();
         }
         if top && job.of.count != 0 {
             let (table, [low, high, entries]) = all.places();
             let (from, at) = split(instances);
-            let words = vec![job.of.count, at, place, low, high, entries];
+            let cull_ratio = if frame >= 60 { rays::instance_cull() } else { 0.0 };
+            let (eye, ratio, most, pool_len) = if cull_ratio > 0.0 && place != NOWHERE {
+                if again {
+                    // Preserve exact active/inactive instance set from the Build frame so PERFORM_UPDATE stays 100% D3D12-legal.
+                    ([0.0f32; 3], -1.0f32, 0u32, 0u32)
+                } else if let (Some(cam), Some(descs)) = (all.camera_eye(), tlas_descs.as_deref()) {
+                    all.counts.tlas_culled.fetch_add(1, Relaxed);
+                    (rays::eye_in_space(cam, descs), cull_ratio, rays::instance_cull_tris(), all.pool_end())
+                } else {
+                    ([0.0f32; 3], 0.0f32, 0u32, 0u32)
+                }
+            } else {
+                ([0.0f32; 3], 0.0f32, 0u32, 0u32)
+            };
+            let words = vec![
+                job.of.count,
+                at,
+                place,
+                low,
+                high,
+                entries,
+                eye[0].to_bits(),
+                eye[1].to_bits(),
+                eye[2].to_bits(),
+                ratio.to_bits(),
+                most,
+                pool_len,
+            ];
             let beside = self.bench(descriptions);
             build.instances = beside;
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
@@ -366,6 +460,7 @@ impl Recorder {
         let c = &all.counts;
         if top {
             c.of_instances.fetch_add(1, Relaxed);
+            c.tlas_updated.fetch_add(u64::from(again), Relaxed);
             c.instances.fetch_add(job.of.count.into(), Relaxed);
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
@@ -462,35 +557,42 @@ impl Recorder {
                 }
             };
             if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
-                list.SetComputeRootSignature(&r.rays.signature);
+                list.SetComputeRootSignature(r.rays.signature());
                 self.state = 0;
                 self.sets[1] = Set::default();
             }
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
-                rays::barrier(&list);
+                rays::barrier_unpack(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
             for b in &batch.builds {
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
+                let to = b.to;
+                let kind = b.of.kind;
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
-                let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
-                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: b.to,
-                    Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
-                    SourceAccelerationStructureData: if b.again { b.to } else { 0 },
-                    ScratchAccelerationStructureData: b.notes,
-                };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                let count = if kind == TOP { b.of.count } else { b.geometries.len() as u32 };
+                let instances = b.instances;
+                let source = if b.again { b.to } else { 0 };
+                let notes = b.notes;
+                let size_at = b.size.map(|(at, _)| at);
+                list.with(&b.geometries, move |l, geoms| {
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to,
+                        Inputs: rays::inputs(kind, flags, count, instances, geoms),
+                        SourceAccelerationStructureData: source,
+                        ScratchAccelerationStructureData: notes,
+                    };
+                    let size = size_at.map(|at| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    });
+                    l.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
                 });
-                list.drained(|l| l.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref)));
             }
-            rays::barrier(&list);
+            rays::barrier(&list, self.compute_queue);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
-            let mut copied = false;
             for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
@@ -502,10 +604,6 @@ impl Recorder {
                     continue;
                 };
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
-                copied = true;
-            }
-            if copied {
-                rays::barrier(&list);
             }
         }
         self.tracker.memory();

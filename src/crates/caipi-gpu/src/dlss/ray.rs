@@ -292,6 +292,8 @@ pub(super) struct Asked {
     pub depth: *mut c_void,
     pub vectors: *mut c_void,
     pub exposure: Option<*mut c_void>,
+    pub reactive: Option<*mut c_void>,
+    pub transparency: Option<*mut c_void>,
     pub out: *mut c_void,
 }
 
@@ -338,7 +340,10 @@ fn evaluate(ngx: &Ngx, ctx: &Context, list: &HostList, state: &mut crate::draw::
     let color = unsafe { ID3D12Resource::from_raw_borrowed(&a.color) };
     // SAFETY: the depth's host copy, as the colour's.
     let depth = unsafe { ID3D12Resource::from_raw_borrowed(&a.depth) }.filter(|_| ctx.flags & FFX_DEPTH_INVERTED != 0);
-    let Some(guides) = crate::rr::gather(list, &plan, a.render, color, depth) else {
+    // SAFETY: the title's reactive and transparency masks (optional), alive through the call.
+    let reactive = a.reactive.as_ref().and_then(|r| unsafe { ID3D12Resource::from_raw_borrowed(r) });
+    let transparency = a.transparency.as_ref().and_then(|t| unsafe { ID3D12Resource::from_raw_borrowed(t) });
+    let Some(guides) = crate::rr::gather(list, &plan, a.render, color, depth, reactive, transparency) else {
         // Nothing of the guides was recorded; a creation of this dispatch was.
         if made {
             state.after_foreign(list);

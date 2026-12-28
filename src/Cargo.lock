@@ -203,6 +203,7 @@ dependencies = [
  "caipi-formats",
  "caipi-game",
  "caipi-loader",
+ "caipi-shader",
  "tracing",
  "windows",
  "windows-sys",

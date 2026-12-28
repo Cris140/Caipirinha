@@ -99,11 +99,22 @@ fn read_mode() -> Mode {
 /// `normal`, 1 `inteiro` (a draw with some pixels of the quad is drawn
 /// whole), 2 `metade` (whole with two or more of the four, else not at
 /// all), 3 `fixo` (the same number of pixels, always the same ones).
-static QUAD_MODE: AtomicU32 = AtomicU32::new(0);
+static QUAD_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Quad masks set, by the pixels they enable (bit i: pixel i of the quad).
 static QUAD_SEEN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub(crate) fn quad_mode() -> u32 {
+    let mode = QUAD_MODE.load(Relaxed);
+    if mode != u32::MAX {
+        return mode;
+    }
+    let read = read_quad_mode();
+    if QUAD_MODE.compare_exchange(u32::MAX, read, Relaxed, Relaxed).is_ok() && read != 0 {
+        tracing::info!(
+            mode = ["normal", "inteiro", "metade", "fixo"][read as usize],
+            "quad dither: pontilhado-teste.txt loaded on first use"
+        );
+    }
     QUAD_MODE.load(Relaxed)
 }
 
@@ -131,7 +142,8 @@ fn read_quad_mode() -> u32 {
 
 fn poll_quad(polls: u64) -> bool {
     let read = read_quad_mode();
-    let old = QUAD_MODE.swap(read, Relaxed);
+    let raw_old = QUAD_MODE.swap(read, Relaxed);
+    let old = if raw_old == u32::MAX { 0 } else { raw_old };
     if old != read {
         tracing::info!(
             mode = ["normal", "inteiro", "metade", "fixo"][read as usize],

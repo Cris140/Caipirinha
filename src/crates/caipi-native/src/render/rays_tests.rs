@@ -12,7 +12,7 @@ fn rays() -> Option<(Gpu, Rays)> {
 #[test]
 fn memory_goes_to_who_gives_it_back() {
     let Some((gpu, r)) = rays() else { return };
-    let quiet = r.structures.bytes().0;
+    let quiet = r.structures.as_ref().unwrap().bytes().0;
     let a = r.take(1000).unwrap();
     let b = r.take(300).unwrap();
     assert!(r.holds(a) && r.holds(b) && !r.holds(0) && !r.holds(a.wrapping_sub(1 << 40)));
@@ -41,7 +41,7 @@ fn memory_goes_to_who_gives_it_back() {
     }
     (0..=super::super::field::FRAMES).for_each(|_| r.frame());
     // (The second thousand is still taken.)
-    assert_eq!(r.structures.bytes().0, quiet + 1024, "{}", r.line());
+    assert_eq!(r.structures.as_ref().unwrap().bytes().0, quiet + 1024, "{}", r.line());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
@@ -55,10 +55,10 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, count: 0 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
-    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let place = |at: u64| unsafe { ((r.places.as_ref().unwrap().cpu + ((at - r.structures.as_ref().unwrap().va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
     let first = r.built(a, is, 5000, false);
     assert!(first != 0 && first != NOWHERE);
@@ -123,7 +123,7 @@ fn run(gpu: &Gpu, r: &Rays, which: Program, source: &[u8], words: &[u32], groups
     gpu.write_buffer(&from, 0, source);
     // SAFETY: buffers of the test's; a program of ours, with its parameters.
     gpu.run(|l| unsafe {
-        l.SetComputeRootSignature(&r.signature);
+        l.SetComputeRootSignature(r.signature());
         l.SetPipelineState(r.program(which));
         l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());

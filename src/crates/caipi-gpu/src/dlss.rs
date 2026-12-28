@@ -1705,6 +1705,71 @@ pub(crate) fn uses<const N: usize>(inputs: [This; N], output: This, render: [u32
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+/// `FfxApiResourceState` bits as legacy D3D12 states (matching `fsr.rs`).
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),
+        (1 << 4, 0x800),
+        (1 << 5, 0x400),
+        (1 << 6, 0x200),
+        (1 << 8, 0x4),
+        (1 << 9, 0x10),
+        (1 << 0, 0),
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// Whether a title mask resource can be handed directly to DLSS SR's
+/// `DLSS.Input.Bias.Current.Color.Mask` (NGX requires a non-typeless single-channel
+/// float/unorm format of at least `render` dimensions).
+fn sr_reactive_mask(mask: Option<&ID3D12Resource>, render: [u32; 2]) -> *mut c_void {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8_UNORM};
+    if crate::rr::title_reactive_mode() == crate::rr::TitleReactive::Off {
+        return std::ptr::null_mut();
+    }
+    let Some(res) = mask else { return std::ptr::null_mut() };
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { res.GetDesc() };
+    if matches!(desc.Format, DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R16_FLOAT)
+        && desc.Width >= u64::from(render[0])
+        && desc.Height >= render[1]
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                size = format_args!("{}x{}", desc.Width, desc.Height),
+                format = desc.Format.0,
+                "DLSS SR: forwarding title FidelityFX reactive mask (DLSS.Input.Bias.Current.Color.Mask)"
+            );
+        }
+        res.as_raw()
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Logs the title's FidelityFX reactive / transparency mask descriptors once.
+fn log_title_masks(reactive: Option<&ID3D12Resource>, transparency: Option<&ID3D12Resource>) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if (reactive.is_none() && transparency.is_none()) || SAID.swap(true, Relaxed) {
+        return;
+    }
+    let desc_of = |r: Option<&ID3D12Resource>| {
+        r.map(|t| {
+            // SAFETY: live D3D12 resource.
+            let d = unsafe { t.GetDesc() };
+            format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+        })
+    };
+    tracing::info!(
+        reactive = ?desc_of(reactive),
+        transparency = ?desc_of(transparency),
+        "DLSS: title FidelityFX masks observed"
+    );
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1726,9 +1791,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // 0x18 color, 0x48 depth, 0x78 motion vectors, 0xA8 exposure,
+    // 0xD8 reactive, 0x108 transparencyAndComposition, 0x138 output.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, transparency, out) = (
+        resource(0x18),
+        resource(0x48),
+        resource(0x78),
+        resource(0xA8),
+        resource(0xD8),
+        resource(0x108),
+        resource(0x138),
+    );
+    let reactive_state: u32 = read(desc, 0xD8 + 0x28);
+    let trans_state: u32 = read(desc, 0x108 + 0x28);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && ctx.xess.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1851,8 +1927,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some(feature) = ready_feature {
             let ctx_flags = ctx.flags;
-            let (color_u, depth_u, vectors_u, exposure_u, out_u) =
-                (color as usize, depth as usize, vectors as usize, exposure as usize, out as usize);
+            let (color_u, depth_u, vectors_u, exposure_u, reactive_u, out_u) =
+                (color as usize, depth as usize, vectors as usize, exposure as usize, reactive as usize, out as usize);
             let title_list_u = title_list as usize;
             let enqueued = crate::list::write_external(
                 title_list,
@@ -1860,11 +1936,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::list::with_state(back, |list, state| {
                         crate::relax::flush(list);
                         state.own_pass(list);
-                        let (c_ptr, d_ptr, v_ptr, e_ptr, o_ptr) = (
+                        let (c_ptr, d_ptr, v_ptr, e_ptr, r_ptr, o_ptr) = (
                             color_u as This,
                             depth_u as This,
                             vectors_u as This,
                             exposure_u as This,
+                            reactive_u as This,
                             out_u as This,
                         );
                         let color_res = input_resource(list, c_ptr);
@@ -1882,6 +1959,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         if exposure.is_none() {
                             NO_EXPOSURE.fetch_add(1, Relaxed);
                         }
+                        let moved_reactive = (!r_ptr.is_null()
+                            && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
+                            && crate::resource::host_side(r_ptr).is_some())
+                        .then_some(ffx_legacy_state(reactive_state));
+                        if let Some(from) = moved_reactive {
+                            crate::barriers::title_transition(list, r_ptr as usize, u32::MAX, from, 0x40);
+                        }
+                        let reactive_res = input_resource(list, r_ptr);
+                        log_title_masks(reactive_res, None);
+                        let sr_reactive = sr_reactive_mask(reactive_res, render);
                         let vector_area = if ctx_flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
                         let (color, vectors) =
                             filtered_and_clean(list, state, color, depth, vectors, render, vector_area, filter);
@@ -1908,6 +1995,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             map.set_resource(c"Depth", depth);
                             map.set_resource(c"MotionVectors", vectors);
                             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+                            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive);
                             map.set_f32(c"Jitter.Offset.X", jitter[0]);
                             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
                             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1928,6 +2016,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         };
                         state.after_foreign(list);
                         list.hold(Box::new(feature));
+                        if let Some(from) = moved_reactive {
+                            crate::barriers::title_transition(list, r_ptr as usize, u32::MAX, 0x40, from);
+                        }
                         if succeeded(result) {
                             crate::raw_shadows::took(false);
                             EVALUATED.fetch_add(1, Relaxed);
@@ -1964,7 +2055,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
     }
-    let uses = uses([color, depth, vectors, exposure], out, render);
+    let uses = uses([color, depth, vectors, exposure, reactive, transparency], out, render);
     crate::native::recorded(title_list, &uses, |list, state| {
         ran = true;
         // A title barrier held for the list's next command (`crate::relax`).
@@ -1997,6 +2088,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        let moved_masks: [(This, Option<u32>); 2] = [(reactive, reactive_state), (transparency, trans_state)].map(|(ptr, st)| {
+            let moved = (!crate::native::on()
+                && !ptr.is_null()
+                && st & crate::ffx::STATE_COMPUTE_READ == 0
+                && crate::resource::host_side(ptr).is_some())
+            .then_some(ffx_legacy_state(st));
+            if let Some(from) = moved {
+                crate::barriers::title_transition(list, ptr as usize, u32::MAX, from, 0x40);
+            }
+            (ptr, moved)
+        });
+        let reactive_res = input_resource(list, reactive);
+        let trans_res = input_resource(list, transparency);
+        log_title_masks(reactive_res, trans_res);
+        let restore_masks = |list: &crate::host::HostList| {
+            for (ptr, moved) in moved_masks {
+                if let Some(from) = moved {
+                    crate::barriers::title_transition(list, ptr as usize, u32::MAX, 0x40, from);
+                }
+            }
+        };
         // TEST: the title's dither filtered into a texture of ours, which DLSS takes as its colour.
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
         let (color, vectors) = filtered_and_clean(list, state, color, depth, vectors, render, vector_area, filter);
@@ -2024,9 +2136,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 depth,
                 vectors,
                 exposure,
+                reactive: reactive_res.map(ID3D12Resource::as_raw),
+                transparency: trans_res.map(ID3D12Resource::as_raw),
                 out,
             };
             if let Some(reset) = ray::dispatch(ngx, ctx, list, state, &asked) {
+                restore_masks(list);
                 EVALUATED.fetch_add(1, Relaxed);
                 TALLY.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -2096,6 +2211,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            restore_masks(list);
             if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -2104,6 +2220,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let sr_reactive = sr_reactive_mask(reactive_res, render);
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -2125,6 +2242,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive);
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -2143,6 +2261,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        restore_masks(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {

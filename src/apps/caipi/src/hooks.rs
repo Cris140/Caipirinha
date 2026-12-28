@@ -3583,3 +3583,246 @@ pub fn population(blake3_hex: &str, base: usize) {
     caipi_hle::population::mark_hooked(crowd_ok, traffic_ok);
     caipi_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
+
+// ---- Boot pad pairing + account picker bypass (Player -> straight to intro) ----
+
+static ACCOUNT_PICKER_BASE: AtomicUsize = AtomicUsize::new(0);
+static ACCOUNT_PICKER_POLL: AtomicUsize = AtomicUsize::new(0);
+static ACCOUNT_PICKER_PENDING: AtomicUsize = AtomicUsize::new(0);
+static ACCOUNT_PICKER_HANDLE: AtomicU64 = AtomicU64::new(0);
+static BOOT_SIGNED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pairs default controller slot 0 at boot (`title+0x538a0b`), signs in the
+/// offline local user (`Player`, XUID `0x0009000000000001`) on `g_user_mgr` as
+/// soon as `XUserAddAsync` registers it, and keeps a fallback hook on
+/// `AccountPicker::OnUpdate` (`title+0x27ed2b5` + `0x27ed36e`) so neither
+/// `"Seletor de conta"` nor `"Conecte um controle"` blocks boot before the
+/// intro video.
+/// Set `CAIPI_AUTO_ACCOUNT=0` to keep the stock boot prompts.
+pub fn auto_account_picker(blake3_hex: &str, base: usize) {
+    if matches!(
+        std::env::var("CAIPI_AUTO_ACCOUNT").ok().as_deref().map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    ) {
+        return;
+    }
+    if blake3_hex != crate::title_opt::TITLE_IMAGE_BLAKE3 {
+        return;
+    }
+    const PAIR_SITE_RVA: usize = 0x0538_a0b;
+    const PAIR_SITE_EXPECTED: [u8; 5] = [0xe8, 0xe0, 0x01, 0x00, 0x00];
+    const PAIR_ORIG_RVA: usize = 0x0538_bf0;
+    const PAIR_ORIG_PROLOGUE: [u8; 6] = [0x48, 0x83, 0xec, 0x28, 0x83, 0x3d];
+    const SET_PAD_RVA: usize = 0x2234_5f0;
+    const SET_PAD_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+
+    const SITE_RVA: usize = 0x27ed_2b5;
+    const SITE_EXPECTED: [u8; 5] = [0xe8, 0xc6, 0x10, 0x00, 0x00];
+    const POLL_SITE_RVA: usize = 0x27ed_36e;
+    const POLL_SITE_EXPECTED: [u8; 5] = [0xe8, 0x2d, 0xca, 0x82, 0xfd];
+    const REFRESH_RVA: usize = 0x27ee_380;
+    const REFRESH_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x68];
+    const CONFIRM_RVA: usize = 0x27ee_8a0;
+    const CONFIRM_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x31];
+    const ACTIVE_USER_RVA: usize = 0x27ed_730;
+    const ACTIVE_USER_PROLOGUE: [u8; 5] = [0x48, 0x83, 0xec, 0x28, 0xe8];
+    const DEFAULT_PAD_RVA: usize = 0x5268_610;
+    const DEFAULT_PAD_PROLOGUE: [u8; 5] = [0xe9, 0x0b, 0x00, 0x00, 0x00];
+    const TRANSITION_RVA: usize = 0x0086_4100;
+    const TRANSITION_PROLOGUE: [u8; 4] = [0x89, 0x51, 0x18, 0xc3];
+    const POLL_TARGET_RVA: usize = 0x0001_9da0;
+    const CTRL_DISC_SITE_RVA: usize = 0x2234_80e;
+    const CTRL_DISC_EXPECTED: [u8; 5] = [0xe8, 0x8d, 0x8e, 0x0a, 0x03];
+    const CTRL_DISC_PATCH: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90]; // xor eax, eax; nop x3
+
+    let pair_site = base + PAIR_SITE_RVA;
+    let site = base + SITE_RVA;
+    let poll_site = base + POLL_SITE_RVA;
+    let ctrl_disc_site = base + CTRL_DISC_SITE_RVA;
+
+    // SAFETY: mapped title image verified by blake3; no title thread runs yet.
+    let ok = unsafe {
+        std::slice::from_raw_parts(pair_site as *const u8, PAIR_SITE_EXPECTED.len()) == PAIR_SITE_EXPECTED
+            && std::slice::from_raw_parts((base + PAIR_ORIG_RVA) as *const u8, PAIR_ORIG_PROLOGUE.len()) == PAIR_ORIG_PROLOGUE
+            && std::slice::from_raw_parts((base + SET_PAD_RVA) as *const u8, SET_PAD_PROLOGUE.len()) == SET_PAD_PROLOGUE
+            && std::slice::from_raw_parts((base + REFRESH_RVA) as *const u8, REFRESH_PROLOGUE.len()) == REFRESH_PROLOGUE
+            && std::slice::from_raw_parts((base + CONFIRM_RVA) as *const u8, CONFIRM_PROLOGUE.len()) == CONFIRM_PROLOGUE
+            && std::slice::from_raw_parts((base + ACTIVE_USER_RVA) as *const u8, ACTIVE_USER_PROLOGUE.len()) == ACTIVE_USER_PROLOGUE
+            && std::slice::from_raw_parts((base + DEFAULT_PAD_RVA) as *const u8, DEFAULT_PAD_PROLOGUE.len()) == DEFAULT_PAD_PROLOGUE
+            && std::slice::from_raw_parts((base + TRANSITION_RVA) as *const u8, TRANSITION_PROLOGUE.len()) == TRANSITION_PROLOGUE
+            && std::slice::from_raw_parts(poll_site as *const u8, POLL_SITE_EXPECTED.len()) == POLL_SITE_EXPECTED
+            && std::slice::from_raw_parts(ctrl_disc_site as *const u8, CTRL_DISC_EXPECTED.len()) == CTRL_DISC_EXPECTED
+    };
+    if !ok {
+        tracing::warn!("hook: auto account picker prologues did not match; skipped");
+        return;
+    }
+
+    ACCOUNT_PICKER_BASE.store(base, Ordering::Release);
+    ACCOUNT_PICKER_POLL.store(base + POLL_TARGET_RVA, Ordering::Release);
+
+    let place_call = |call_site: usize, expected: &[u8; 5], target: usize| {
+        let mut stub = [0u8; 14];
+        stub[0] = 0xff;
+        stub[1] = 0x25;
+        stub[6..].copy_from_slice(&(target as u64).to_le_bytes());
+        caipi_loader::place_stub(call_site, &stub)
+            .and_then(|tramp| caipi_loader::transfer(0xe8, call_site, expected.len(), tramp))
+            .and_then(|patch| unsafe { caipi_loader::patch(call_site, expected, &patch) })
+    };
+
+    let placed = place_call(pair_site, &PAIR_SITE_EXPECTED, boot_pair_pads_hook as *const () as usize)
+        .and_then(|()| place_call(site, &SITE_EXPECTED, account_picker_refresh_hook as *const () as usize))
+        .and_then(|()| place_call(poll_site, &POLL_SITE_EXPECTED, account_picker_poll_hook as *const () as usize))
+        .and_then(|()| unsafe { caipi_loader::patch(ctrl_disc_site, &CTRL_DISC_EXPECTED, &CTRL_DISC_PATCH) });
+    match placed {
+        Ok(()) => tracing::info!("hook: boot pad auto-pair + auto account sign-in + controller-disconnected popup suppressed"),
+        Err(error) => tracing::warn!(%error, "hook: auto account picker not placed"),
+    }
+}
+
+/// Ensures pad slot 0 is paired and attempts to bind `handle` on `g_user_mgr`.
+/// Returns the active signed-in user handle if bound, or 0 if not yet registered.
+unsafe fn ensure_pad_and_sign_in(base: usize, handle: u64) -> u64 {
+    const DEFAULT_PAD_GLOBAL_RVA: usize = 0x6dd5_858;
+    const SET_PAD_RVA: usize = 0x2234_5f0;
+    const ACTIVE_USER_RVA: usize = 0x27ed_730;
+    const USER_MGR_RVA: usize = 0x9ab3_020;
+    const DEFAULT_PAD_RVA: usize = 0x5268_610;
+
+    type SetPadFn = extern "system" fn(u32);
+    type GetActiveUserFn = extern "system" fn() -> u64;
+    type LookupUserFn = extern "system" fn(*mut u8, u64, *mut u64, *mut u8) -> u8;
+    type GetDefaultPadFn = extern "system" fn() -> u32;
+    type SignInPadFn = extern "system" fn(*mut u8, u32, u64, u8);
+
+    // SAFETY: caller verified `base` against `TITLE_IMAGE_BLAKE3`.
+    unsafe {
+        let pad_slot = (base + DEFAULT_PAD_GLOBAL_RVA) as *const i32;
+        if pad_slot.read_volatile() < 0 {
+            let set_pad: SetPadFn = std::mem::transmute(base + SET_PAD_RVA);
+            set_pad(0);
+            static LOGGED_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_PAD.swap(true, Ordering::Relaxed) {
+                tracing::info!("hook: auto-paired default controller slot 0");
+            }
+        }
+        let get_active: GetActiveUserFn = std::mem::transmute(base + ACTIVE_USER_RVA);
+        let mut active = get_active();
+        if active == 0 && handle != 0 {
+            let mgr = (base + USER_MGR_RVA) as *mut u8;
+            let vtable = *mgr.cast::<*const usize>();
+            if !vtable.is_null() {
+                let lookup: LookupUserFn = std::mem::transmute(*vtable.add(0x30 / size_of::<usize>()));
+                let mut scratch = [0u8; 64];
+                if lookup(mgr, handle, &raw mut active, scratch.as_mut_ptr()) != 0 && active == handle {
+                    let get_pad: GetDefaultPadFn = std::mem::transmute(base + DEFAULT_PAD_RVA);
+                    let mut pad = get_pad();
+                    if pad >= 4 {
+                        pad = 0;
+                    }
+                    let sign_in: SignInPadFn = std::mem::transmute(*vtable.add(0x38 / size_of::<usize>()));
+                    sign_in(mgr, pad, handle, 1);
+                } else {
+                    active = 0;
+                }
+            }
+        }
+        active
+    }
+}
+
+extern "system" fn boot_pair_pads_hook() {
+    let base = ACCOUNT_PICKER_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    const PAIR_ORIG_RVA: usize = 0x0538_bf0;
+    type PairOrigFn = extern "system" fn();
+    // SAFETY: verified title function `0x538bf0()`.
+    let orig: PairOrigFn = unsafe { std::mem::transmute(base + PAIR_ORIG_RVA) };
+    orig();
+
+    if BOOT_SIGNED_IN.load(Ordering::Relaxed) {
+        return;
+    }
+    const OFFLINE_XUID: u64 = 0x0009_0000_0000_0001;
+    // SAFETY: runs on the title's main loop right after `g_user_mgr->Update()`.
+    let active = unsafe { ensure_pad_and_sign_in(base, OFFLINE_XUID) };
+    if active != 0 && !BOOT_SIGNED_IN.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            handle = %format!("{active:#x}"),
+            "hook: early boot sign-in bound Player to pad 0 before account picker"
+        );
+    }
+}
+
+extern "system" fn account_picker_refresh_hook(picker: *mut u8) {
+    let base = ACCOUNT_PICKER_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    const REFRESH_RVA: usize = 0x27ee_380;
+    const CONFIRM_RVA: usize = 0x27ee_8a0;
+    type RefreshFn = extern "system" fn(*mut u8);
+    type ConfirmFn = extern "system" fn(*mut *mut u8);
+    // SAFETY: verified title function address and ABI (`rcx = AccountPicker*`).
+    let refresh: RefreshFn = unsafe { std::mem::transmute(base + REFRESH_RVA) };
+    refresh(picker);
+
+    if picker.is_null() {
+        return;
+    }
+    // SAFETY: `picker` is a live `AccountPicker*` from `picker_update`; offsets
+    // +0x78 (user handle), +0x81 (user ready), +0x82 (confirmed) are verified by disassembly.
+    let (ready, confirmed, handle) = unsafe {
+        (
+            picker.add(0x81).read(),
+            picker.add(0x82).read(),
+            picker.add(0x78).cast::<u64>().read_unaligned(),
+        )
+    };
+    if ready == 1 && confirmed == 0 && handle != 0 {
+        let mut slot = picker;
+        // SAFETY: `picker_cb` expects `rcx = &AccountPicker*` and sets `[picker+0x82] = 1`.
+        let confirm: ConfirmFn = unsafe { std::mem::transmute(base + CONFIRM_RVA) };
+        confirm(&raw mut slot);
+        ACCOUNT_PICKER_HANDLE.store(handle, Ordering::Release);
+        ACCOUNT_PICKER_PENDING.store(picker as usize, Ordering::Release);
+    }
+}
+
+extern "system" fn account_picker_poll_hook(id: u32, out_event: *mut u32) {
+    let poll_addr = ACCOUNT_PICKER_POLL.load(Ordering::Acquire);
+    if poll_addr != 0 {
+        type PollFn = extern "system" fn(u32, *mut u32);
+        // SAFETY: verified title function `0x19da0(ecx = id, rdx = &mut u32)`.
+        let poll: PollFn = unsafe { std::mem::transmute(poll_addr) };
+        poll(id, out_event);
+    }
+    let picker_raw = ACCOUNT_PICKER_PENDING.swap(0, Ordering::AcqRel);
+    if picker_raw == 0 {
+        return;
+    }
+    let base = ACCOUNT_PICKER_BASE.load(Ordering::Acquire);
+    let handle = ACCOUNT_PICKER_HANDLE.load(Ordering::Acquire);
+    if base == 0 || handle == 0 {
+        return;
+    }
+    const TRANSITION_RVA: usize = 0x0086_4100;
+    const TRANSITION_ACCOUNT_SELECTED: u32 = 0x3cca_f19b;
+    type TransitionFn = extern "system" fn(*mut u8, u32);
+
+    unsafe {
+        let active = ensure_pad_and_sign_in(base, handle);
+        if active != 0 {
+            BOOT_SIGNED_IN.store(true, Ordering::Release);
+            let transition: TransitionFn = std::mem::transmute(base + TRANSITION_RVA);
+            transition(picker_raw as *mut u8, TRANSITION_ACCOUNT_SELECTED);
+            tracing::info!(
+                handle = %format!("{active:#x}"),
+                "hook: signed in Player on pad 0 and bypassed account picker (0x3ccaf19b)"
+            );
+        }
+    }
+}

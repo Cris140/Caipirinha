@@ -1485,6 +1485,56 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Copies multiple contiguous source ranges into one contiguous destination range in a single D3D12 call.
+    #[inline]
+    pub(crate) fn copy_runs(&self, to: u32, runs: &[(u32, u32)], total: u32) {
+        if runs.len() == 1 {
+            self.copy(to, runs[0].0, runs[0].1);
+            return;
+        }
+        let dst = [self.seen.at(to)];
+        let dst_sizes = [total];
+        if runs.len() <= 64 {
+            let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+            let mut src_sizes = [0u32; 64];
+            for (i, &(from, count)) in runs.iter().enumerate() {
+                srcs[i] = self.plain.at(from);
+                src_sizes[i] = count;
+            }
+            // SAFETY: slots of our own heaps; single contiguous destination range, multiple source ranges.
+            unsafe {
+                self.device.CopyDescriptors(
+                    1,
+                    dst.as_ptr(),
+                    Some(dst_sizes.as_ptr()),
+                    runs.len() as u32,
+                    srcs.as_ptr(),
+                    Some(src_sizes.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        } else {
+            let mut srcs = Vec::with_capacity(runs.len());
+            let mut src_sizes = Vec::with_capacity(runs.len());
+            for &(from, count) in runs {
+                srcs.push(self.plain.at(from));
+                src_sizes.push(count);
+            }
+            // SAFETY: slots of our own heaps; single contiguous destination range, multiple source ranges.
+            unsafe {
+                self.device.CopyDescriptors(
+                    1,
+                    dst.as_ptr(),
+                    Some(dst_sizes.as_ptr()),
+                    runs.len() as u32,
+                    srcs.as_ptr(),
+                    Some(src_sizes.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();

@@ -430,7 +430,15 @@ pub(super) struct Lowering {
     /// (`(round(63 * v) << 2) | class`), as the replacement tracers and denoisers write it:
     /// user-data index and table dword (`CAIPI_LINEAR_SHADOW_ATLAS`).
     pub linear_shadow_atlas_b: Option<(u8, u32)>,
+    /// Under Soft RT miss mode (`crate::soft_rt_miss`), walks in [`OCCLUDED_WALKS`] answer a
+    /// hit instead of a miss so daytime indoor irradiance probes stay occluded.
+    pub occluded_walks: bool,
 }
+
+/// Programs whose BVH walks answer a hit rather than a miss under `soft_rt_miss`:
+/// `CS_IrradianceCache_ShadowTrace_WithFar` (`0xf607_780a_a8e5_02d0`), preventing unoccluded
+/// sunlight from blowing out indoor rooms in daytime (from AURA / Darner, GPL-3.0-or-later).
+const OCCLUDED_WALKS: &[u64] = &[0xf607_780a_a8e5_02d0];
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -478,6 +486,7 @@ fn lowering_of(h: u64) -> Lowering {
         linear_shadow_atlas_b: (super::linear_shadow_atlas()
             && matches!(h, 0xeb9a_057a_81d1_8c42 | 0xe6ac_855a_4cdd_b16d))
             .then_some((5, 88)),
+        occluded_walks: crate::soft_rt_miss() && OCCLUDED_WALKS.contains(&h),
     }
 }
 
@@ -497,6 +506,7 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             linear_shadow_atlas_b: None,
+            occluded_walks: false,
         }) };
 }
 
@@ -755,7 +765,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer, linear_shadow_atlas_b,
+            bounded_scalar_reads, rounded_points, uint_buffer, linear_shadow_atlas_b, occluded_walks,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -790,6 +800,9 @@ fn rules_digest_with_scoped(
             f.u64(11);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if occluded_walks {
+            f.u64(12);
         }
         any = true;
     }

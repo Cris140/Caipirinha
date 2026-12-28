@@ -35,6 +35,7 @@ use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker, done};
 use super::listing;
+use super::multidraw;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
@@ -71,6 +72,16 @@ mod camera {
     /// So many of their words are read: the turn's rows from word 0 on, the projection's scales at 16 and 21, the turn's inverse from 32 on, the
     /// position at 48.
     pub(super) const WORDS: usize = 51;
+}
+
+/// Where the water ray prepass's surface and depth stand, for Ray Reconstruction ([`crate::outside::Outside::water`]).
+mod water {
+    /// The water ray prepass compute programs (without and with screen-space hits), matching `caipi-gpu`'s `keep_rr_water`.
+    pub(super) const PROGRAMS: [u64; 2] = [0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a];
+    /// Root parameter 1; surface at entry 9 (dword 72), depth at entry 3 (dword 24).
+    pub(super) const ROOT: u8 = 1;
+    pub(super) const SURFACE: u32 = 9;
+    pub(super) const DEPTH: u32 = 3;
 }
 
 /// A list of ours that is being recorded.
@@ -126,22 +137,27 @@ impl Inbox {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
         self.1.store(true, Release);
     }
-    fn take(&self) -> Vec<Said> {
-        if self.1.swap(false, Acquire) { std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() }
+    #[inline]
+    fn has(&self) -> bool {
+        self.1.load(Relaxed)
+    }
+    fn take_into(&self, out: &mut Vec<Said>) {
+        if self.1.swap(false, Acquire) {
+            out.append(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        }
     }
 }
 
-/// The barriers that wait in the engine's block at `b`; they are taken out of it.
+/// The barriers that wait in the engine's block at `b`; they are taken out of it into `out`.
 ///
 /// # Safety
 /// `b` is a block of a context of the engine's, on the thread that records into it.
-pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
+pub(crate) unsafe fn waiting_into(b: usize, out: &mut Vec<Said>) {
     // SAFETY: the caller's; groups and records as the engine wrote them ([`block`]).
     unsafe {
         let groups = get::<u32>(b + block::GROUP_COUNT);
-        let mut said = Vec::new();
         if groups == 0 {
-            return said;
+            return;
         }
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
@@ -150,18 +166,29 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
                 asked::said(kind, count, records);
             }
             if kind != 1 {
-                said.push(Said::Memory);
+                out.push(Said::Memory);
                 continue;
             }
-            said.extend((0..count as usize).map(|i| {
+            out.reserve(count as usize);
+            for i in 0..count as usize {
                 let record = records + 64 * i;
-                Said::Texture { layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
-            }));
+                out.push(Said::Texture { layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) });
+            }
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
         ((b + block::GROUP_ROOM) as *mut u64).write(0);
-        said
     }
+}
+
+/// The barriers that wait in the engine's block at `b`; they are taken out of it.
+///
+/// # Safety
+/// `b` is a block of a context of the engine's, on the thread that records into it.
+pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
+    let mut said = Vec::new();
+    // SAFETY: the caller's.
+    unsafe { waiting_into(b, &mut said) };
+    said
 }
 
 /// Who keeps our lists and runs them in the engine's order ([`super::submit`]).
@@ -342,7 +369,7 @@ impl Renderer {
             counts: Counts::default(),
             whys: Mutex::default(),
             same: ByTurns::of("CAIPI_PC_SAME"),
-            waits: ByTurns::says(Some(std::env::var("CAIPI_PC_WAITS").as_deref().unwrap_or("0"))),
+            waits: ByTurns::says(Some(std::env::var("CAIPI_PC_WAITS").as_deref().unwrap_or("1"))),
         })
     }
 
@@ -657,6 +684,48 @@ struct Fixed {
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+    vrs: (u32, usize),
+}
+
+/// Zero-allocation per-frame cache of copied descriptor runs (reuses its flat arena across frames).
+#[derive(Default)]
+struct CopyCache {
+    arena: Vec<u32>,
+    /// `(hash, len) -> (offset_in_arena, first_ring_slot)`
+    map: Map<(u64, u32), (u32, u32)>,
+}
+
+impl CopyCache {
+    #[inline]
+    fn hash(from: &[u32]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &v in from {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    #[inline]
+    fn get(&self, from: &[u32]) -> Option<u32> {
+        let h = Self::hash(from);
+        let &(off, first) = self.map.get(&(h, from.len() as u32))?;
+        let slice = self.arena.get(off as usize..off as usize + from.len())?;
+        (slice == from).then_some(first)
+    }
+
+    #[inline]
+    fn insert(&mut self, from: &[u32], first: u32) {
+        let h = Self::hash(from);
+        let off = self.arena.len() as u32;
+        self.arena.extend_from_slice(from);
+        self.map.insert((h, from.len() as u32), (off, first));
+    }
+
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.map.clear();
+    }
 }
 
 /// See the module.
@@ -687,8 +756,9 @@ pub(crate) struct Recorder {
     same: bool,
     tables: [[Table; 4]; 2],
     stamps: u64,
-    /// Room for the words of a table ([`Self::words`]).
+    /// Room for the words of a table ([`Self::words`]) and barrier scratch ([`Self::barriers`]).
     scratch: Vec<u32>,
+    said_buf: Vec<Said>,
     fixed: Fixed,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
@@ -702,7 +772,10 @@ pub(crate) struct Recorder {
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
-    copies: Map<Box<[u32]>, u32>,
+    copies: CopyCache,
+    /// Per-recorder cache of RT structure lookups, invalidated whenever `r.rays.generation()` advances.
+    rays_gen: u64,
+    rays_cache: Map<u64, Option<Option<u64>>>,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -716,6 +789,12 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+    /// Buffered consecutive graphics draws to merge into one `ExecuteIndirect` call.
+    batch: multidraw::Batch,
+    /// When true, `arguments()` updates `self.sets[0]` in RAM without emitting `SetGraphicsRoot*` on `list`.
+    batch_suppress: bool,
+    /// Per-recorder raw shadow chain state (`CAIPI_RAW_SHADOWS`).
+    raw_chains: super::raw_shadows::Chains,
 }
 
 /// Reads a `T` of the context.
@@ -744,6 +823,8 @@ mod structures;
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
     pub(crate) fn new(r: Arc<Renderer>, ctx: usize, compute_queue: bool, inbox: Arc<Inbox>) -> Result<Recorder, String> {
+        let mut tracker = Tracker::default();
+        tracker.compute = compute_queue;
         Ok(Recorder {
             targets: Targets::new(&r.device)?,
             r,
@@ -758,13 +839,14 @@ impl Recorder {
             inbox,
             behind: None,
             worked: false,
-            tracker: Tracker::default(),
+            tracker,
             tally: Tally::default(),
             sets: Default::default(),
             same: true,
             tables: Default::default(),
             stamps: 0,
             scratch: Vec::new(),
+            said_buf: Vec::new(),
             fixed: Fixed::default(),
             vertices: Vec::new(),
             state: 0,
@@ -773,7 +855,9 @@ impl Recorder {
             object: 0,
             program: None,
             runs: Map::default(),
-            copies: Map::default(),
+            copies: CopyCache::default(),
+            rays_gen: 0,
+            rays_cache: Map::default(),
             went: 0,
             frame: 0,
             beside: Map::default(),
@@ -781,6 +865,9 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            batch: multidraw::Batch::default(),
+            batch_suppress: false,
+            raw_chains: super::raw_shadows::Chains::default(),
         })
     }
 
@@ -891,6 +978,8 @@ impl Recorder {
         }
         self.worked = false;
         self.calls = 0;
+        self.batch.clear();
+        self.batch_suppress = false;
         self.sets = Default::default();
         self.same = r.same.on();
         self.fixed = Fixed::default();
@@ -915,8 +1004,82 @@ impl Recorder {
         true
     }
 
+    /// Emits any buffered graphics multidraw batch into the currently open list.
+    /// Singletons emit a plain direct draw call; batches of 2+ draws emit one `ExecuteIndirect`.
+    #[inline]
+    pub(crate) fn flush_batch(&mut self) {
+        if !self.batch.active() {
+            return;
+        }
+        self.flush_batch_cold();
+    }
+
+    fn flush_batch_cold(&mut self) {
+        let count = self.batch.count;
+        let kind = self.batch.kind;
+        let first = self.batch.first_args;
+        let sig = self.batch.sig.take();
+        self.batch.count = 0;
+        self.batch.made = 0;
+
+        if self.open.is_none() {
+            self.batch.bytes.clear();
+            return;
+        }
+
+        if count == 1 {
+            let list = self.list();
+            // Draw #1 already bound its root arguments directly on `list`.
+            // SAFETY: open direct graphics list with matching PSO, targets, fixed state, and root args.
+            unsafe {
+                match kind {
+                    multidraw::DrawKind::Vertices => list.DrawInstanced(first[0], first[1], first[2], 0),
+                    multidraw::DrawKind::Indices => list.DrawIndexedInstanced(first[0], first[1], first[2], first[3] as i32, 0),
+                    multidraw::DrawKind::Groups => list.DispatchMesh(first[0], 1, 1),
+                }
+            }
+            self.batch.bytes.clear();
+            multidraw::note_batch(1);
+            return;
+        }
+
+        let Some(sig) = sig else {
+            self.batch.bytes.clear();
+            return;
+        };
+        let len = self.batch.bytes.len() as u64;
+        let (at, to) = self.room(len, 16);
+        let r = self.shared();
+        let list = self.list();
+        // SAFETY: `room` returned `len` bytes inside `r.views.tables`; `sig.cmd_sig` matches the bound root signature.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.batch.bytes.as_ptr(), to.cast::<u8>(), self.batch.bytes.len());
+            list.ExecuteIndirectMany(&sig.cmd_sig, count, &r.views.tables.resource, at);
+        }
+        self.batch.bytes.clear();
+
+        // Per D3D12 spec, root parameters mutated by `ExecuteIndirect` become undefined on `list`.
+        for &entry in &sig.entries {
+            match entry {
+                multidraw::Entry::View { param, .. } => {
+                    self.sets[0].values[param as usize] = u64::MAX;
+                }
+                multidraw::Entry::Constants { param, .. } => {
+                    for b in &mut self.sets[0].blocks {
+                        if b.0 == param {
+                            *b = (NONE, 0);
+                        }
+                    }
+                }
+            }
+        }
+        self.sets[0].last = Last::default();
+        multidraw::note_batch(count);
+    }
+
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
+        self.flush_batch();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         let list = open.commands();
@@ -984,6 +1147,8 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
+        // SAFETY: open direct list; reset VRS to 1x1 before external passes (upscalers, HDR, RR).
+        unsafe { super::vrs::reset(&list, &mut self.fixed.vrs) };
         self.tracker.emit(&list);
         list.drained(f);
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
@@ -1001,6 +1166,7 @@ impl Recorder {
         self.bound.clear();
         self.program = None;
         self.object = 0;
+        self.raw_chains.reset();
     }
 
     /// The bits raised for a draw or dispatch, after the passes that want to be called were; and those before that.
@@ -1053,38 +1219,53 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
+    #[inline]
     pub(crate) unsafe fn barriers(&mut self) {
+        // Fast path: 90%+ of draws/dispatches have no pending barriers or inbox entries.
+        // SAFETY: `self.block` is a live block of this context.
+        if !self.inbox.has() && unsafe { get::<u32>(self.block + block::GROUP_COUNT) } == 0 {
+            return;
+        }
         // (What was written down came before any barrier that waits now.)
-        let mut said = self.inbox.take();
+        let mut said = std::mem::take(&mut self.said_buf);
+        said.clear();
+        self.inbox.take_into(&mut said);
         // SAFETY: the caller's.
-        said.extend(unsafe { waiting(self.block) });
-        for s in said {
+        unsafe { waiting_into(self.block, &mut said) };
+        for s in said.drain(..) {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
                 Said::Memory => self.tracker.memory_for(asked::SAID),
             }
         }
+        self.said_buf = said;
     }
 
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
+        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
+            if after == WRITTEN {
+                super::halfrate::note_uav(tex.id);
+            }
+            // (Targets become ones when they are bound.)
+            let target = matches!(after, 2 | 4);
+            let _ = self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+        }
         // What a copy or shaders wrote, without a change of our layout to wait for it.
         if matches!(before, WRITTEN | 8 | 10) {
             self.tracker.memory_for(asked::AFTER_WRITES);
-        }
-        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
-            // (Targets become ones when they are bound.)
-            let target = matches!(after, 2 | 4);
-            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
         }
     }
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
         if let Some(tex) = self.r.texture(object, written) {
+            if written {
+                super::halfrate::note_uav(tex.id);
+            }
             self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
         }
     }
@@ -1109,6 +1290,19 @@ impl Recorder {
             }
             self.put(at::WORKED, 1u8);
             self.barriers();
+            if matches!(
+                work,
+                Work::Vertices { count: 0, .. }
+                    | Work::Vertices { instances: 0, .. }
+                    | Work::Indices { count: 0, .. }
+                    | Work::Indices { instances: 0, .. }
+                    | Work::Groups { count: 0 }
+            ) {
+                return;
+            }
+            if super::halfrate::skip_draw() {
+                return;
+            }
             let r = self.shared();
             let list = self.list();
             let Some(made) = self.graphics_program(bits) else {
@@ -1129,12 +1323,82 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
+            super::halfrate::note_draw(&self.bound, self.fixed.viewport);
+            if super::vrs::active() {
+                let vrs_flags = self.program.as_ref().map_or(0, |(_, p)| p.vrs_flags);
+                let colours = self.targets_of.map_or(0, |(_, c)| c);
+                let vp = self.fixed.viewport.map_or([0.0, 0.0], |v| [f32::from_bits(v[2]), f32::from_bits(v[3])]);
+                if let Some(want) = super::vrs::want(&r.device, vrs_flags, colours, vp)
+                    && want != self.fixed.vrs
+                {
+                    self.flush_batch();
+                    super::vrs::apply_want(&list, want, &mut self.fixed.vrs);
+                }
+            }
+            let draw_kind = match work {
+                Work::Vertices { .. } => Some(multidraw::DrawKind::Vertices),
+                Work::Indices { .. } => Some(multidraw::DrawKind::Indices),
+                Work::Groups { .. } => Some(multidraw::DrawKind::Groups),
+                Work::Indirect { .. } => None,
+            };
+            let made_ptr = std::ptr::from_ref(made) as usize;
+            let batchable = !self.compute_queue
+                && multidraw::on()
+                && !listing::on()
+                && !listing::watches()
+                && clock::running().is_none()
+                && draw_kind.is_some();
+            if self.batch.active()
+                && (!batchable
+                    || self.tracker.has_pending()
+                    || self.batch.is_full(PIECE as usize)
+                    || !draw_kind.is_some_and(|k| self.batch.matches(made_ptr, k)))
+            {
+                self.flush_batch();
+            }
             if !self.arguments(&list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if self.tracker.has_pending() {
+                self.flush_batch();
+            }
             self.tracker.emit_for(&list, done::DRAWS);
+            if batchable
+                && let Some(kind) = draw_kind
+                && let Some(sig) = if self.batch.active() {
+                    self.batch.sig.clone()
+                } else {
+                    made.multidraw_sig(&r.device, kind)
+                }
+            {
+                let (args_arr, args_len) = match work {
+                    Work::Vertices { count, instances, first } => ([count, instances, first, 0, 0], 4),
+                    Work::Indices { count, instances, first, base } => ([count, instances, first, base as u32, 0], 5),
+                    Work::Groups { count } => ([count, 1, 1, 0, 0], 3),
+                    Work::Indirect { .. } => unreachable!(),
+                };
+                if !self.batch.active() {
+                    self.batch.made = made_ptr;
+                    self.batch.kind = kind;
+                    self.batch.first_args = args_arr;
+                    self.batch.bytes.clear();
+                    self.batch.sig = Some(sig.clone());
+                }
+                sig.pack(
+                    &mut self.batch.bytes,
+                    &self.sets[0].values,
+                    &self.sets[0].blocks,
+                    &self.sets[0].words,
+                    &args_arr[..args_len],
+                );
+                self.batch.count += 1;
+                self.worked = true;
+                self.tally.draws += 1;
+                return;
+            }
+            self.flush_batch();
             let counted = if listing::on() { list.drained(|l| listing::count(l)) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1178,6 +1442,7 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.flush_batch();
             let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
             let (bits, before) = self.raised(pipe);
             if pipe == Pipe::Compute && before & engine::SHARED != 0 {
@@ -1186,16 +1451,51 @@ impl Recorder {
             self.note_tables(1, bits);
             self.put(at::WORKED, 1u8);
             self.barriers();
+            if indirect.is_none() && (groups[0] == 0 || groups[1] == 0 || groups[2] == 0) {
+                return;
+            }
             let r = self.shared();
             let program: usize = ctx!(self, at::PROGRAM);
             // (A program whose pipeline the engine has not made yet has another number there.)
             let object = if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 { 0 } else { get::<usize>(program + 0x120) };
-            let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
-            let Some(made) = made else {
+            let Some(prog) = self.program_of(object) else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            let (hr_kind, hr_hash, raw_shadow, ambient_role) = (prog.half_rate, prog.compute_hash, prog.raw_shadow, prog.ambient_role);
+            if ambient_role == super::ambient::Role::Miss as u8 && super::ambient::skip_opaque_sky_miss() {
+                let (_, constants, _, _) = pipe.values();
+                if ctx!(self, constants, u32) == super::ambient::MISS_OPAQUE {
+                    return;
+                }
+            }
+            let raw_override = if raw_shadow != 0 && super::raw_shadows::enabled() {
+                match self.raw_chains.decide(hr_hash, &r.programs.pipelines, (outside().raw_shadows_cleans)()) {
+                    super::raw_shadows::Action::Skip => return,
+                    super::raw_shadows::Action::Raw(raw_made) => Some(raw_made),
+                    super::raw_shadows::Action::Normal => None,
+                }
+            } else {
+                None
+            };
+            let made: &Made = match &raw_override {
+                Some(raw_made) => raw_made,
+                None => {
+                    let Some(m) = r.programs.ready(prog, false) else {
+                        r.counts.left_out.fetch_add(1, Relaxed);
+                        self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
+                        return;
+                    };
+                    m
+                }
+            };
+            if super::halfrate::need_dispatch_check(hr_kind) {
+                let uavs = self.dispatch_uav_keys(pipe, made);
+                if super::halfrate::check_dispatch(hr_kind, hr_hash, &uavs) {
+                    return;
+                }
+            }
             let list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
@@ -1206,9 +1506,14 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if (outside().wants_rays)() && self.program.as_ref().is_some_and(|(_, p)| p.is_compute(camera::PROGRAM)) {
+            if ((outside().wants_rays)() || super::rays::instance_cull() > 0.0)
+                && self.program.as_ref().is_some_and(|(_, p)| p.is_compute(camera::PROGRAM))
+            {
                 self.tell_camera(pipe);
             }
+            let water_prepass = !self.compute_queue
+                && (outside().wants_water)()
+                && self.program.as_ref().is_some_and(|(_, p)| water::PROGRAMS.iter().any(|&h| p.is_compute(h)));
             self.tracker.emit_for(&list, done::DISPATCHES);
             let began = slow::begins();
             match indirect {
@@ -1229,7 +1534,198 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+            if ambient_role != 0 && !self.compute_queue && super::ambient::enabled() {
+                self.after_ambient(&list, pipe, ambient_role);
+            }
+            if water_prepass {
+                self.tell_water(pipe);
+            }
         }
+    }
+
+    /// Runs the Soft RT indirect lighting stand-in immediately after a `Resolve`, `Radiance`,
+    /// `Air`, or `Alpha` compute dispatch (`super::ambient`). Never runs when DXR 1.1 is active.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`].
+    #[cold]
+    unsafe fn after_ambient(&mut self, list: &List, pipe: Pipe, role_raw: u8) {
+        let Some(role) = super::ambient::Role::from_u8(role_raw) else { return };
+        if role == super::ambient::Role::Miss {
+            return;
+        }
+        let r = self.shared();
+        // SAFETY: the caller's: tables and records bound in this context.
+        unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return };
+            let lookup = |rec_self: &mut Self, slot_num: u8, entry: u32| -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, super::textures::Shape, u32)> {
+                let i = roots.table_at(slot_num)?;
+                let c = rec_self.cell(1, i, entry);
+                if c.record == 0 {
+                    return None;
+                }
+                let tex = match r.views.read(c.record)? {
+                    Says::Shader { resource, .. } | Says::Unordered { resource, .. } => r.textures.get(resource.object)?,
+                    Says::Placed { desc, .. } => {
+                        let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                        let obj = r.textures.target_at(addr).or_else(|| r.textures.copied_at(addr))?;
+                        r.textures.get(obj)?
+                    }
+                    _ => return None,
+                };
+                let slot = rec_self.slot_of(1, i, entry);
+                let handle = r.views.card(slot);
+                Some((handle, tex.title, tex.format))
+            };
+            let (img_slot, img_entry) = match role {
+                super::ambient::Role::Resolve => super::ambient::LIGHT,
+                super::ambient::Role::Radiance => super::ambient::RADIANCE,
+                super::ambient::Role::Air => super::ambient::AIR,
+                super::ambient::Role::Alpha => super::ambient::ALPHA,
+                super::ambient::Role::Miss => return,
+            };
+            let Some((image, img_shape, img_fmt)) = lookup(self, img_slot, img_entry) else {
+                return;
+            };
+            // Match the expected texture dimension & format before touching it.
+            let ok = match role {
+                super::ambient::Role::Resolve => !img_shape.volume() && (img_fmt == 42 || img_shape.format == 42),
+                super::ambient::Role::Radiance => !img_shape.volume() && (img_fmt == 26 || img_shape.format == 26),
+                super::ambient::Role::Air | super::ambient::Role::Alpha => img_shape.volume() && (img_fmt == 26 || img_shape.format == 26),
+                super::ambient::Role::Miss => false,
+            };
+            if !ok || img_shape.width == 0 || img_shape.height == 0 {
+                return;
+            }
+            let (depth, depth_size) = if role == super::ambient::Role::Resolve {
+                let Some((dh, ds, _)) = lookup(self, super::ambient::DEPTH.0, super::ambient::DEPTH.1) else {
+                    return;
+                };
+                if ds.volume() || ds.width != img_shape.width || ds.height != img_shape.height {
+                    return;
+                }
+                (dh, [ds.width as u32, ds.height])
+            } else {
+                (image, [img_shape.width as u32, img_shape.height])
+            };
+            let views = super::ambient::Views {
+                image,
+                depth,
+                size: [img_shape.width as u32, img_shape.height],
+                slices: if img_shape.volume() { img_shape.depth.max(1) } else { 1 },
+                depth_size,
+            };
+            if super::ambient::after(&r.device, list, role, &views) {
+                self.state = 0;
+                self.sets[1] = Set::default();
+            }
+        }
+    }
+
+    /// Collects unique resource keys for every UAV bound to a compute dispatch (for half-rate probation & conflict detection).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`].
+    #[cold]
+    unsafe fn dispatch_uav_keys(&mut self, pipe: Pipe, made: &Made) -> Vec<u64> {
+        let mut keys = Vec::new();
+        let r = self.shared();
+        // SAFETY: the caller's: tables and records bound in this context.
+        unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return keys };
+            for i in 0..4 {
+                self.table(pipe, 1, i, &roots);
+            }
+            let (_, _, _, unordered) = pipe.values();
+            let push_record = |keys: &mut Vec<u64>, record: u64| {
+                if record == 0 {
+                    return;
+                }
+                match r.views.read(record) {
+                    Some(Says::Unordered { resource, .. }) => {
+                        let key = match r.textures.get(resource.object) {
+                            Some(t) => super::halfrate::tex_key(t.id),
+                            None => super::halfrate::obj_key(resource.object),
+                        };
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                    Some(Says::Placed { unordered: true, desc, .. }) => {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        let key = r
+                            .textures
+                            .target_at(address)
+                            .or_else(|| r.textures.copied_at(address))
+                            .and_then(|obj| r.textures.get(obj))
+                            .map_or_else(|| super::halfrate::addr_key(address), |t| super::halfrate::tex_key(t.id));
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            let plan = made.plan.clone();
+            let views_base = get::<u64>(r.engine.views);
+            let record_at = |tables: &[Table; 4], i: usize, entry: u32| -> u64 {
+                let t = &tables[i];
+                if t.run != NONE {
+                    let place = t.run + entry;
+                    if place >= TITLE { 0 } else { views_base + 32 * u64::from(place) }
+                } else {
+                    t.cells.get(entry as usize).map_or(0, |c| c.record)
+                }
+            };
+            let mut scanned_tables = 0u8;
+            for &(slot, entry) in &plan.slot_entries {
+                if let Some(i) = roots.table_at(slot) {
+                    let record = record_at(&self.tables[1], i, entry);
+                    push_record(&mut keys, record);
+                }
+            }
+            for stage in &plan.stages {
+                for (_, v) in stage.uavs.iter().flat_map(|run| &run.views) {
+                    if let Some(i) = roots.table_at(v.slot) {
+                        let record = record_at(&self.tables[1], i, v.entry);
+                        push_record(&mut keys, record);
+                    }
+                }
+                if let Some(words) = &stage.words {
+                    for &(_, src) in &words.from {
+                        if let Source::Table { slot, .. } = src
+                            && let Some(i) = roots.table_at(slot)
+                            && scanned_tables & (1u8 << i) == 0
+                        {
+                            scanned_tables |= 1u8 << i;
+                            let count = if self.tables[1][i].run == NONE {
+                                self.tables[1][i].cells.len() as u32
+                            } else {
+                                roots.layout(i).map_or(0, |l| l.size()).min(256)
+                            };
+                            for entry in 0..count {
+                                let record = record_at(&self.tables[1], i, entry);
+                                push_record(&mut keys, record);
+                            }
+                        }
+                    }
+                }
+                let (first, count) = roots.unordered;
+                for v in &stage.root_uavs {
+                    let i = v.slot.wrapping_sub(first);
+                    if i < count {
+                        let address = r.space.title_address(ctx!(self, unordered + 8 * usize::from(i)));
+                        if address != 0 {
+                            let key = super::halfrate::addr_key(address);
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        keys
     }
 
     /// Tells those outside of the camera, which stands in the constants of the program that is about to run.
@@ -1251,9 +1747,65 @@ impl Recorder {
                 && len >= bytes
                 && self.r.space.read(address, words.as_mut_ptr().cast(), bytes)
             {
-                (outside().camera)(&words);
+                let eye = [f32::from_bits(words[48]), f32::from_bits(words[49]), f32::from_bits(words[50])];
+                self.r.rays.set_camera(eye);
+                if (outside().wants_rays)() {
+                    (outside().camera)(&words);
+                }
             }
         }
+    }
+
+    /// Copies the water ray prepass's surface and depth textures to Ray Reconstruction's water guides
+    /// ([`crate::outside::Outside::water`]), using [`Self::aside`] so layouts and list state stay clean.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`].
+    #[cold]
+    unsafe fn tell_water(&mut self, pipe: Pipe) {
+        const TEXTURE_2D: u32 = 4;
+        // SAFETY: the caller's: tables and records bound for the dispatch that just ran.
+        let (surface, depth) = unsafe {
+            let Some(i) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(water::ROOT)) else { return };
+            let r = self.shared();
+            let mut resolve = |entry: u32| -> Option<Arc<Tex>> {
+                let record = self.cell(1, i, entry).record;
+                if record == 0 {
+                    return None;
+                }
+                match r.views.read(record)? {
+                    Says::Shader { resource, desc }
+                        if desc.is_none_or(|d| d[1] == TEXTURE_2D && d[4] == 0 && d[6] == 0) =>
+                    {
+                        r.texture(resource.object, false)
+                    }
+                    Says::Placed { unordered: false, desc, .. } => {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        r.textures
+                            .target_at(address)
+                            .or_else(|| r.textures.copied_at(address))
+                            .and_then(|obj| r.textures.get(obj))
+                    }
+                    _ => None,
+                }
+            };
+            let (Some(surface), Some(depth)) = (resolve(water::SURFACE), resolve(water::DEPTH)) else {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!("PC renderer: water ray prepass surface or depth texture could not be resolved for RR water guides");
+                }
+                return;
+            };
+            (surface, depth)
+        };
+        let both = [surface.clone(), depth.clone()];
+        // SAFETY: open engine context on graphics queue; `aside` ends the current list, transitions both
+        // textures to COMMON, runs the copy, and restores tracking.
+        let _ = unsafe {
+            self.aside(&both, |list| {
+                (outside().water)(list, &surface.resource, &depth.resource);
+            })
+        };
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
@@ -1510,11 +2062,29 @@ impl Recorder {
                 }
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
-            let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
-            if quad == Some(0) {
-                r.counts.masked.fetch_add(1, Relaxed);
-                return None;
-            }
+            let quad = match engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask) {
+                None => None,
+                Some(0) => {
+                    r.counts.masked.fetch_add(1, Relaxed);
+                    return None;
+                }
+                Some(pixels) => match (outside().quad_mode)() {
+                    1 => None,
+                    2 => {
+                        if pixels.count_ones() >= 2 {
+                            None
+                        } else {
+                            r.counts.masked.fetch_add(1, Relaxed);
+                            return None;
+                        }
+                    }
+                    3 => {
+                        let fixed = [0, 0b0001, 0b1001, 0b0111, 0b1111][pixels.count_ones() as usize];
+                        if fixed == 0b1111 { None } else { Some(fixed) }
+                    }
+                    _ => Some(pixels),
+                },
+            };
             let made = r.programs.ready(p, quad.is_some())?;
             Some((made, quad.unwrap_or(0xf)))
         }
@@ -1535,6 +2105,7 @@ impl Recorder {
         }
         views[8] = ctx!(self, at::DEPTH);
         if self.targets_of != Some((views, colours)) {
+            self.flush_batch();
             self.targets_of = None;
             if self.targets.room() {
                 list.settle();
@@ -1584,6 +2155,7 @@ impl Recorder {
         unsafe {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             if self.fixed.viewport != Some(viewport) {
+                self.flush_batch();
                 self.fixed.viewport = Some(viewport);
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
@@ -1591,22 +2163,26 @@ impl Recorder {
             let [x, y, w, h, ..] = viewport.map(f32::from_bits);
             let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
             if self.fixed.scissor != Some(scissor) {
+                self.flush_batch();
                 self.fixed.scissor = Some(scissor);
                 let [left, top, right, bottom] = scissor;
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
             }
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
+                self.flush_batch();
                 self.fixed.blend = Some(blend);
                 list.OMSetBlendFactor(blend.map(f32::from_bits));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
             if self.fixed.stencil != Some(stencil) {
+                self.flush_batch();
                 self.fixed.stencil = Some(stencil);
                 list.OMSetStencilRef(stencil & 0xff);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
+                self.flush_batch();
                 self.fixed.bounds = Some(bounds);
                 list.OMSetDepthBounds(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
             }
@@ -1628,6 +2204,7 @@ impl Recorder {
                 _ => why(&r, &format!("topology {topology}"))?,
             };
             if self.fixed.topology != Some(card) {
+                self.flush_batch();
                 self.fixed.topology = Some(card);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(card));
             }
@@ -1650,6 +2227,7 @@ impl Recorder {
                 (self.r.space.va(address), count * stride, stride == 4)
             };
             if self.fixed.index != Some(set) {
+                self.flush_batch();
                 self.fixed.index = Some(set);
                 let view = D3D12_INDEX_BUFFER_VIEW {
                     BufferLocation: set.0,
@@ -1687,6 +2265,7 @@ impl Recorder {
             n += 1;
         }
         if self.vertices != views[..n] {
+            self.flush_batch();
             self.vertices.clear();
             self.vertices.extend_from_slice(&views[..n]);
             // (What lies in places behind them is not read.)
@@ -1713,10 +2292,16 @@ impl Recorder {
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
             if self.state != state.as_raw() as usize {
+                if n == 0 {
+                    self.flush_batch();
+                }
                 self.state = state.as_raw() as usize;
                 made.set_in(list);
             }
             if self.sets[n].signature != signature.as_raw() as usize {
+                if n == 0 {
+                    self.flush_batch();
+                }
                 self.sets[n].anew(signature.as_raw() as usize);
                 if n == 0 { list.SetGraphicsRootSignature(signature) } else { list.SetComputeRootSignature(signature) }
             }
@@ -1725,6 +2310,9 @@ impl Recorder {
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
+            if n == 0 {
+                self.flush_batch();
+            }
             self.sets[n].system = true;
             let value = self.r.views.card(SYSTEM).ptr;
             self.set(list, n, param, Kind::Views, value);
@@ -1733,11 +2321,25 @@ impl Recorder {
         let changed = std::mem::replace(&mut self.sets[n].last, now).changed(&now);
         self.tally.same += u64::from(changed != u64::MAX);
         self.tally.all_same += u64::from(changed == 0);
-        let changed = if self.same && plan.stages.len() <= STAGES { changed } else { u64::MAX };
+        let mut changed = if self.same && plan.stages.len() <= STAGES { changed } else { u64::MAX };
+        if n == 0 && self.batch.active() {
+            let table_changed = changed == u64::MAX
+                || self.batch.sig.as_ref().is_none_or(|s| changed & s.table_slots_mask != 0);
+            if table_changed {
+                self.flush_batch();
+                // If `ExecuteIndirect` ran, `sets[0]` was invalidated: force full rebind for this draw.
+                if self.sets[0].last.plan == 0 {
+                    self.sets[0].last = now;
+                    changed = u64::MAX;
+                }
+            }
+        }
+        self.batch_suppress = n == 0 && self.batch.active();
         for (k, stage) in plan.stages.iter().enumerate() {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, (k, stage), quad, changed) };
         }
+        self.batch_suppress = false;
         true
     }
 
@@ -1748,6 +2350,12 @@ impl Recorder {
             return;
         }
         *was = value;
+        if n == 0 && self.batch_suppress {
+            debug_assert!(!matches!(kind, Kind::Views), "descriptor table changed while multidraw batch is active");
+            if !matches!(kind, Kind::Views) {
+                return;
+            }
+        }
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
@@ -2046,35 +2654,66 @@ impl Recorder {
             let mut words = std::mem::take(&mut self.scratch);
             words.clear();
             words.reserve(count as usize);
-            for e in 0..count {
-                // Nearly all are the engine's persistent records, of which only the word is wanted here: the rest of a cell is not looked up for it.
-                if !special
-                    && let Some(&Cell { record, known: false, .. }) = self.tables[n][i].cells.get(e as usize)
-                    && let Some(place) = self.persistent(record)
-                {
-                    words.push(r.views.told_word(place, packed));
-                    continue;
-                }
-                let c = self.cell(n, i, e);
-                let word = if halves.binary_search(&(title_slot, e)).is_ok() {
-                    let twin = self.ring_slots(1);
-                    if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
-                } else if numbers.binary_search(&(title_slot, e)).is_ok() {
-                    let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
-                    if let Some((va, size)) = copy {
-                        let slot = self.ring_slots(1);
-                        r.views.copied(slot, va, size);
-                        slot
-                    } else {
-                        r.views.slot_word(self.slot_of(n, i, e), packed)
+            let views_base = get::<u64>(r.engine.views);
+            if !special && run == NONE {
+                let cells_len = self.tables[n][i].cells.len();
+                for e in 0..count {
+                    if (e as usize) < cells_len {
+                        let cell = self.tables[n][i].cells[e as usize];
+                        if !cell.known {
+                            let place = cell.record.wrapping_sub(views_base) / 32;
+                            if place < u64::from(TITLE) {
+                                words.push(r.views.told_word(place as u32, packed));
+                                continue;
+                            }
+                        }
                     }
-                } else if c.short != 0 {
-                    c.short
-                } else {
-                    let slot = self.slot_of(n, i, e);
-                    r.views.word(slot, packed)
-                };
-                words.push(word);
+                    let c = self.cell(n, i, e);
+                    let word = if c.short != 0 {
+                        c.short
+                    } else {
+                        let slot = self.slot_of(n, i, e);
+                        r.views.word(slot, packed)
+                    };
+                    words.push(word);
+                }
+            } else {
+                for e in 0..count {
+                    let is_half = !halves.is_empty() && halves.binary_search(&(title_slot, e)).is_ok();
+                    let is_num = !is_half && !numbers.is_empty() && numbers.binary_search(&(title_slot, e)).is_ok();
+                    // Nearly all entries even in a `special` table are plain persistent records: avoid full cell lookup.
+                    if !is_half
+                        && !is_num
+                        && run == NONE
+                        && let Some(&Cell { record, known: false, .. }) = self.tables[n][i].cells.get(e as usize)
+                    {
+                        let place = record.wrapping_sub(views_base) / 32;
+                        if place < u64::from(TITLE) {
+                            words.push(r.views.told_word(place as u32, packed));
+                            continue;
+                        }
+                    }
+                    let c = self.cell(n, i, e);
+                    let word = if is_half {
+                        let twin = self.ring_slots(1);
+                        if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                    } else if is_num {
+                        let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
+                        if let Some((va, size)) = copy {
+                            let slot = self.ring_slots(1);
+                            r.views.copied(slot, va, size);
+                            slot
+                        } else {
+                            r.views.slot_word(self.slot_of(n, i, e), packed)
+                        }
+                    } else if c.short != 0 {
+                        c.short
+                    } else {
+                        let slot = self.slot_of(n, i, e);
+                        r.views.word(slot, packed)
+                    };
+                    words.push(word);
+                }
             }
             let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
@@ -2105,15 +2744,19 @@ impl Recorder {
                 self.set(list, n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
             for v in &stage.structures {
-                let at = roots.table_at(v.slot).map_or(0, |i| self.structure_of(n, i, v.entry));
+                let (at, beside) = if r.rays.on() {
+                    roots.table_at(v.slot).map_or((r.rays.nothing, None), |i| self.structure_and_beside(n, i, v.entry))
+                } else {
+                    (nothing, None)
+                };
                 self.set(list, n, v.param, Kind::Shader, at);
                 if let Some(param) = v.places {
-                    let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
+                    let places = beside.map_or(nothing, |place| r.rays.pool() + place);
                     self.set(list, n, param, Kind::Unordered, places);
                 }
             }
             if let Some(param) = stage.pool.filter(|_| all) {
-                self.set(list, n, param, Kind::Unordered, r.rays.pool());
+                self.set(list, n, param, Kind::Unordered, if r.rays.on() { r.rays.pool() } else { nothing });
             }
             for v in stage.cbvs.iter().filter(|v| among(changed, v.slot)) {
                 let va = match roots.table_at(v.slot) {
@@ -2192,6 +2835,7 @@ impl Recorder {
                         }
                     },
                     Source::Zero | Source::FirstGroupX => 0,
+                    Source::One => 1,
                     Source::Address { slot, entry, high } => {
                         let at = roots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
                         if high { (at >> 32) as u32 } else { at as u32 }
@@ -2214,7 +2858,9 @@ impl Recorder {
                         return;
                     }
                     if n == 0 {
-                        list.SetGraphicsRoot32BitConstants(param, words);
+                        if !self.batch_suppress {
+                            list.SetGraphicsRoot32BitConstants(param, words);
+                        }
                     } else {
                         list.SetComputeRoot32BitConstants(param, words);
                     }
@@ -2284,21 +2930,34 @@ impl Recorder {
                 self.runs.insert(key, (from[0], shifts));
                 return (from[0], shifts);
             }
-            if let Some(&first) = self.copies.get(&*from) {
+            if let Some(first) = self.copies.get(from) {
                 self.tally.runs_again += 1;
                 self.runs.insert(key, (first, shifts));
                 return (first, shifts);
             }
             let first = self.ring_slots(run.count);
-            // Views that follow each other there too are copied in one go.
-            let mut at = 0;
+            // Collect contiguous source sub-runs and copy them in a single batched CopyDescriptors call.
+            let mut sub_stack = [(0u32, 0u32); SHORT];
+            let mut sub_heap = Vec::new();
+            let mut n_sub = 0usize;
+            let mut at = 0usize;
             while at < from.len() {
                 let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                r.views.copy(first + at as u32, from[at], same as u32);
+                if n_sub < SHORT {
+                    sub_stack[n_sub] = (from[at], same as u32);
+                } else {
+                    if sub_heap.is_empty() {
+                        sub_heap.extend_from_slice(&sub_stack);
+                    }
+                    sub_heap.push((from[at], same as u32));
+                }
+                n_sub += 1;
                 at += same;
             }
+            let sub_slice = if sub_heap.is_empty() { &sub_stack[..n_sub] } else { &sub_heap };
+            r.views.copy_runs(first, sub_slice, run.count);
             self.tally.runs += 1;
-            self.copies.insert((&*from).into(), first);
+            self.copies.insert(from, first);
             self.runs.insert(key, (first, shifts));
             (first, shifts)
         }

@@ -230,6 +230,20 @@ fn numbering() -> bool {
     ACTIVE.load(Relaxed) || crate::xefg::presents()
 }
 
+static MIN_QUEUE_TAKEN: AtomicBool = AtomicBool::new(true);
+
+fn min_queue_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("CAIPI_REFLEX_MIN_QUEUE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(on, "Reflex: bUseMinQueueTime (CAIPI_REFLEX_MIN_QUEUE)");
+        on
+    })
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
@@ -257,7 +271,7 @@ fn give(wanted: u8) {
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
                 use_markers: 1,
-                use_min_queue_time: 0,
+                use_min_queue_time: u8::from(on && min_queue_wanted() && MIN_QUEUE_TAKEN.load(Relaxed)),
                 reserved: [0; 30],
             };
             // SAFETY: the host device and a structure of the version it
@@ -266,7 +280,18 @@ fn give(wanted: u8) {
             let status = if api.streamline {
                 crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
             } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+                let first = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+                if first != 0 && mode.use_min_queue_time != 0 {
+                    mode.use_min_queue_time = 0;
+                    let without = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+                    if without == 0 {
+                        MIN_QUEUE_TAKEN.store(false, Relaxed);
+                        tracing::info!(status = first, "Reflex: driver rejected bUseMinQueueTime; fell back cleanly");
+                    }
+                    without
+                } else {
+                    first
+                }
             };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");

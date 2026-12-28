@@ -65,13 +65,16 @@ impl Can {
         }
     }
 
+    fn has_dxr11(&self) -> bool {
+        self.rays >= D3D12_RAYTRACING_TIER_1_1.0
+    }
+
     fn lacks(&self) -> Vec<&'static str> {
         [
             (self.model >= D3D_SHADER_MODEL_6_6.0, "programs of shader model 6.6"),
             (self.binding >= D3D12_RESOURCE_BINDING_TIER_3.0, "room for a million views at once (resource binding tier 3)"),
             (self.tiles >= D3D12_TILED_RESOURCES_TIER_2.0, "memory filled in piece by piece (tiled resources tier 2)"),
             (self.mesh >= D3D12_MESH_SHADER_TIER_1.0, "mesh shaders"),
-            (self.rays >= D3D12_RAYTRACING_TIER_1_1.0, "ray tracing out of ordinary programs (DXR 1.1)"),
             (self.barriers, "enhanced barriers"),
         ]
         .into_iter()
@@ -268,6 +271,11 @@ pub(super) fn born(device: &ID3D12Device) -> Result<(), String> {
     if !lacks.is_empty() {
         return Err(format!("the card does not have {}", lacks.join(", ")));
     }
+    if !can.has_dxr11() {
+        super::soft_rt::enable("GPU lacks DXR 1.1 (e.g. GTX 16xx)");
+    } else if super::soft_rt::forced() {
+        super::soft_rt::enable("CAIPI_PC_SOFT_RT=1");
+    }
     tracing::info!("PC renderer: what the card can do: {can:x?}");
     let (all, _) = beside(std::env::var("CAIPI_PC_OWN_MEMORY").ok().as_deref(), can.in_place, 0);
     ALL_BESIDE.store(all, Relaxed);
@@ -327,10 +335,14 @@ mod tests {
 
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
-        assert_eq!(Can::default().lacks().len(), 6);
+        assert_eq!(Can::default().lacks().len(), 5);
         let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true };
         assert_eq!(enough.lacks(), Vec::<&str>::new());
-        assert_eq!(Can { rays: 10, tiles: 1, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["memory", "ray tr"]);
+        assert!(enough.has_dxr11());
+        let gtx16 = Can { rays: 10, ..enough };
+        assert_eq!(gtx16.lacks(), Vec::<&str>::new());
+        assert!(!gtx16.has_dxr11());
+        assert_eq!(Can { rays: 10, tiles: 1, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["memory"]);
         assert_eq!(Can { in_place: false, ..enough }.lacks(), Vec::<&str>::new());
     }
 

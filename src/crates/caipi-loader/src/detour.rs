@@ -37,7 +37,7 @@ const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
 /// The most bytes a detour displaces: a five-byte jump can end inside an
 /// instruction of up to fifteen.
-const MAX_DISPLACED: usize = 19;
+pub const MAX_DISPLACED: usize = 19;
 /// One detour's room in a page: the relay, the copy and the jump back.
 const SLOT: usize = (JUMP_LEN + MAX_DISPLACED + JUMP_LEN).next_multiple_of(16);
 const PAGE: usize = 0x1000;

@@ -521,7 +521,10 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     if listed.is_empty() {
         return Err(format!("no list of the engine's pipelines is there: {lists:?}"));
     }
-    let wanted = in_order(listed, drawn);
+    let wanted: Vec<_> = in_order(listed, drawn)
+        .into_iter()
+        .filter(|(_, (p, _))| !p.compute.is_some_and(|h| super::retranslate::wants_or_soft_rt(pipelines.pack(), h)))
+        .collect();
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     // (What is missing is found out in any case.)
     let mut looks = |n: usize| {

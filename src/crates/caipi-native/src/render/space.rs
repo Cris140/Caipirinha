@@ -149,11 +149,15 @@ impl Block {
     }
 }
 
-/// `CAIPI_PC_LARGE=1`.
+/// `CAIPI_PC_LARGE`: `1` on, `0` off, unset = on automatically when the card has at least 10 GiB VRAM.
 fn large() -> bool {
     static LARGE: OnceLock<bool> = OnceLock::new();
     *LARGE.get_or_init(|| {
-        let on = std::env::var_os("CAIPI_PC_LARGE").is_some_and(|v| v == "1");
+        let on = match std::env::var("CAIPI_PC_LARGE").ok().as_deref().map(str::trim) {
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+            _ => card::get().is_some_and(|c| c.memory >= (10 << 30)),
+        };
         tracing::info!("PC renderer: memory behind the addresses by 2 MiB (CAIPI_PC_LARGE) {}", if on { "on" } else { "off" });
         on
     })

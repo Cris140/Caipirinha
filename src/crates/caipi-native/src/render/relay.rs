@@ -16,8 +16,7 @@
 //! A job writes some dozens of lists. It does not wait at the end of one: closing it is a command too, and the next one follows in the ring. Whoever has
 //! the card run a list asks first whether it is closed ([`Closing`]). (At first the job waited: 9 ms a frame, in which its thread span.)
 //!
-//! `CAIPI_PC_RELAY` says how many such threads there are (nought: every job calls the driver itself, as before; nothing said: what the processor has room
-//! for, [`usual`]). Behind a stroke it can say from how many
+//! `CAIPI_PC_RELAY` says how many such threads there are (nought: every job calls the driver itself, as before). Behind a stroke it can say from how many
 //! microseconds on a job gets one, and behind another one from how many on it keeps it (`4/3500/1750`: [`Use`]). Several of these with commas between
 //! them take turns, one for each report in the log: that is for measuring.
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -34,17 +33,18 @@ use windows::core::Interface;
 
 type Real = ID3D12GraphicsCommandList7;
 
-/// Bytes in a ring (a lighting job writes about as many), what a command begins on, and how many are told of at a time.
-const ROOM: usize = 1 << 20;
+/// Bytes in a ring (2 MiB so long lighting jobs rarely wait for room), what a command begins on, and how many are told of at a time.
+const ROOM: usize = 2 << 20;
 const STEP: usize = 16;
-const BATCH: u64 = 16 << 10;
+const BATCH: u64 = 32 << 10;
 /// A command larger than this goes to the list itself.
 const LARGE: usize = ROOM / 16;
 /// How long the thread looks for more before it sleeps.
 /// (Nobody waits for it, as a rule, and the processors have other things to do.)
 const LOOKS: Duration = Duration::from_micros(15);
-/// How many threads there are at the most.
-const MOST: usize = 6;
+/// How many threads there are unless somebody says otherwise, and at the most.
+const THREADS: usize = 2;
+const MOST: usize = 8;
 /// The least a job has to take for that (microseconds), and the least for it to stay so: it is shorter then.
 const FROM: [u32; 2] = [7_000, 3_500];
 /// Where shorter ones get a thread too, only a job at least so long gets the last one that is free: the frame waits for the longest.
@@ -336,6 +336,8 @@ struct Use {
 }
 
 impl Use {
+    const USUAL: Use = Use { threads: THREADS, from: FROM };
+
     fn says(one: &str) -> Option<Use> {
         let mut parts = one.split('/').map(|n| n.trim().parse::<u32>().ok());
         let threads = (parts.next()?? as usize).min(MOST);
@@ -359,7 +361,7 @@ struct Pool {
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let turns = turns(std::env::var("CAIPI_PC_RELAY").ok().as_deref(), std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let turns = turns(std::env::var("CAIPI_PC_RELAY").ok().as_deref());
         let count = turns.iter().map(|u| u.threads).max().unwrap_or(0);
         let relays: &'static [Relay] = Box::leak((0..count).map(|_| Relay::new()).collect());
         for relay in relays {
@@ -367,7 +369,7 @@ fn pool() -> &'static Pool {
                 super::super::engine::order::raise();
                 relay.follow();
             };
-            if let Err(why) = std::thread::Builder::new().name("caipi-relay".into()).spawn(follows) {
+            if let Err(why) = std::thread::Builder::new().name("larp-relay".into()).spawn(follows) {
                 // (Then the job's own thread gives its commands on.)
                 tracing::warn!("PC renderer: no thread to hand commands on: {why}");
             }
@@ -376,22 +378,9 @@ fn pool() -> &'static Pool {
     })
 }
 
-fn turns(says: Option<&str>, processors: usize) -> Vec<Use> {
+fn turns(says: Option<&str>) -> Vec<Use> {
     let all: Vec<Use> = says.unwrap_or("").split(',').filter_map(Use::says).collect();
-    if all.is_empty() { vec![usual(processors)] } else { all }
-}
-
-/// How many there are unless somebody says otherwise. Each is one more thread that wants a processor while the recording runs: four from 3.5 ms on were
-/// the best of what was tried with sixteen processors. Below that nobody has measured; there it is as many as leave the engine's workers theirs.
-fn usual(processors: usize) -> Use {
-    let (threads, start) = match processors {
-        16.. => (4, FROM[1]),
-        13.. => (3, FROM[1]),
-        12 => (2, FROM[0]),
-        8.. => (1, FROM[0]),
-        _ => (0, FROM[0]),
-    };
-    Use { threads, from: [start, start / 2] }
+    if all.is_empty() { vec![Use::USUAL] } else { all }
 }
 
 impl Pool {
@@ -769,6 +758,11 @@ impl List {
         let (s, b) = (Lent::of(signature), Lent::of(buffer));
         unsafe { self.give(move |l| l.ExecuteIndirect(s.get(), 1, b.get(), at, None, 0)) }
     }
+    /// (`count` commands packed at `at` of `buffer`.)
+    pub(crate) unsafe fn ExecuteIndirectMany(&self, signature: &ID3D12CommandSignature, count: u32, buffer: &ID3D12Resource, at: u64) {
+        let (s, b) = (Lent::of(signature), Lent::of(buffer));
+        unsafe { self.give(move |l| l.ExecuteIndirect(s.get(), count, b.get(), at, None, 0)) }
+    }
     pub(crate) unsafe fn RSSetViewports(&self, viewports: &[D3D12_VIEWPORT; 1]) {
         let v = *viewports;
         unsafe { self.give(move |l| l.RSSetViewports(&v)) }
@@ -776,6 +770,23 @@ impl List {
     pub(crate) unsafe fn RSSetScissorRects(&self, rects: &[RECT; 1]) {
         let r = *rects;
         unsafe { self.give(move |l| l.RSSetScissorRects(&r)) }
+    }
+    pub(crate) unsafe fn RSSetShadingRate(&self, rate: D3D12_SHADING_RATE, combiners: Option<[D3D12_SHADING_RATE_COMBINER; 2]>) {
+        unsafe { self.give(move |l| l.RSSetShadingRate(rate, combiners.as_ref().map(|c| c.as_ptr()))) }
+    }
+    /// `image`: raw `ID3D12Resource` pointer kept alive forever (0 = `None`).
+    pub(crate) unsafe fn RSSetShadingRateImage(&self, image: usize) {
+        unsafe {
+            self.give(move |l| {
+                if image == 0 {
+                    l.RSSetShadingRateImage(None);
+                } else {
+                    let raw = image as *mut c_void;
+                    let res = ID3D12Resource::from_raw_borrowed(&raw);
+                    l.RSSetShadingRateImage(res.as_deref());
+                }
+            });
+        }
     }
     pub(crate) unsafe fn OMSetBlendFactor(&self, factor: [f32; 4]) {
         unsafe { self.give(move |l| l.OMSetBlendFactor(Some(&factor))) }
@@ -806,8 +817,14 @@ impl List {
     pub(crate) unsafe fn ClearRenderTargetView(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: [f32; 4]) {
         unsafe { self.give(move |l| l.ClearRenderTargetView(view, &colour, None)) }
     }
+    pub(crate) unsafe fn ClearRenderTargetViewRects(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: [f32; 4], rects: &[RECT]) {
+        unsafe { self.give_with(rects, move |l, r| l.ClearRenderTargetView(view, &colour, Some(r))) }
+    }
     pub(crate) unsafe fn ClearDepthStencilView(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, what: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8) {
         unsafe { self.give(move |l| l.ClearDepthStencilView(view, what, depth, stencil, None)) }
+    }
+    pub(crate) unsafe fn ClearDepthStencilViewRects(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, what: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, rects: &[RECT]) {
+        unsafe { self.give_with(rects, move |l, r| l.ClearDepthStencilView(view, what, depth, stencil, Some(r))) }
     }
     pub(crate) unsafe fn CopyBufferRegion(&self, to: &ID3D12Resource, to_at: u64, from: &ID3D12Resource, from_at: u64, bytes: u64) {
         let (to, from) = (Lent::of(to), Lent::of(from));
@@ -891,7 +908,7 @@ mod tests {
         in_order(no_list(), 5_000);
         with_relay(1, |list, relay| {
             in_order(list, 60_000);
-            assert!(relay.written.get() > 4 * ROOM as u64, "{} bytes", relay.written.get());
+            assert!(relay.written.get() > 3 * ROOM as u64, "{} bytes", relay.written.get());
         });
     }
 
@@ -970,24 +987,12 @@ mod tests {
     #[test]
     fn the_numbers_of_threads_take_turns() {
         let of = |threads, from| Use { threads, from };
-        let turns = |says| super::turns(says, 12);
-        assert_eq!(turns(None), [of(2, FROM)]);
+        assert_eq!(turns(None), [Use::USUAL]);
         assert_eq!(turns(Some("0")), [of(0, FROM)]);
         assert_eq!(turns(Some("0, 1,3")), [0, 1, 3].map(|n| of(n, FROM)));
         assert_eq!(turns(Some("99,x")), [of(MOST, FROM)]);
-        assert_eq!(turns(Some("2, 4/3000,4/3000/2000, 3/1000/5000,/7,5/")), [of(2, FROM), of(4, [3_000, 1_500]), of(4, [3_000, 2_000]), of(3, [1_000; 2]), of(5, FROM)]);
-        assert!(!of(2, FROM).shared() && of(2, [3_000, 1_500]).shared());
-    }
-
-    /// Unless somebody says how many, it goes by the processor.
-    #[test]
-    fn a_small_processor_gets_fewer_threads() {
-        for (processors, threads, start) in [(4, 0, 7_000), (6, 0, 7_000), (8, 1, 7_000), (12, 2, 7_000), (14, 3, 3_500), (16, 4, 3_500), (32, 4, 3_500)] {
-            assert_eq!(super::turns(None, processors), [Use { threads, from: [start, start / 2] }], "{processors} processors");
-            assert_eq!(super::turns(Some(""), processors), super::turns(None, processors));
-        }
-        // (What wins with sixteen is what the switch would say.)
-        assert_eq!(super::turns(None, 16), super::turns(Some("4/3500"), 4));
+        assert_eq!(turns(Some("2, 4/3000,4/3000/2000, 3/1000/5000,/7,5/")), [Use::USUAL, of(4, [3_000, 1_500]), of(4, [3_000, 2_000]), of(3, [1_000; 2]), of(5, FROM)]);
+        assert!(!Use::USUAL.shared() && of(2, [3_000, 1_500]).shared());
     }
 
     /// Where there are more jobs than threads the last thread is left for a long one.

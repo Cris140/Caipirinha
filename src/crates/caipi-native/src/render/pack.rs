@@ -13,11 +13,12 @@
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose.
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::{
@@ -113,12 +114,18 @@ pub struct Code(In);
 enum In {
     File { map: Arc<Map>, at: usize, len: usize },
     Own(&'static [u8]),
+    Owned(Arc<[u8]>),
 }
 
 impl Code {
     /// So many bytes from `at` on in a mapped file. (They have to be inside it.)
     pub(super) fn of(map: Arc<Map>, at: usize, len: usize) -> Code {
         Code(In::File { map, at, len })
+    }
+
+    /// An owned DXIL byte buffer (used by on-the-fly retranslation).
+    pub(super) fn owned(bytes: Vec<u8>) -> Code {
+        Code(In::Owned(bytes.into()))
     }
 }
 
@@ -129,6 +136,7 @@ impl Deref for Code {
         match &self.0 {
             In::File { map, at, len } => &map.bytes()[*at..at + len],
             In::Own(code) => code,
+            In::Owned(code) => code,
         }
     }
 }
@@ -150,6 +158,8 @@ pub struct Pack {
     slim: Option<Slim>,
     /// See [`Self::with_narrow`].
     narrow: Option<Slim>,
+    /// Compute programs retranslated on the fly via `caipi-shader` (`CAIPI_PC_RETRANSLATE`).
+    retranslated: Mutex<HashMap<u64, Option<Program>>>,
 }
 
 impl Pack {
@@ -170,7 +180,24 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, slim: None, narrow: None })
+        Ok(Self { map: Arc::new(map), programs, others: None, slim: None, narrow: None, retranslated: Mutex::default() })
+    }
+
+    /// Retranslates a compute program from its original console DXBC once via `caipi-shader`
+    /// and caches the override in memory so `program(hash, Stage::Compute)` returns it instead
+    /// of `render.pack`'s entry.
+    pub(super) fn retranslate_compute(&self, hash: u64, console_dxbc: &[u8]) {
+        if self.retranslated.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&hash) {
+            return;
+        }
+        let result = match super::retranslate::translate_compute(hash, console_dxbc) {
+            Ok(prog) => Some(prog),
+            Err(why) => {
+                tracing::warn!(hash = %format!("{hash:016x}"), why, "PC renderer: retranslate failed; keeping render.pack");
+                None
+            }
+        };
+        self.retranslated.lock().unwrap_or_else(|e| e.into_inner()).entry(hash).or_insert(result);
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
@@ -219,6 +246,12 @@ impl Pack {
         self.entry((hash, stage, USUAL)).is_some() || super::own::program(hash, stage).is_some()
     }
 
+    /// Whether the packed DXIL for `(hash, stage)` sets `SHADER_FEATURE_RAYTRACING_TIER_1_1`
+    /// (`0x100000`) in its `SFI0` chunk.
+    pub(crate) fn uses_dxr11(&self, hash: u64, stage: Stage) -> bool {
+        self.entry((hash, stage, USUAL)).is_some_and(|e| dxil_uses_dxr11(&self.code(e)))
+    }
+
     fn entry(&self, key: (u64, Stage, u8)) -> Option<&Entry> {
         self.programs.binary_search_by(|e| e.key().cmp(&key)).ok().map(|i| &self.programs[i])
     }
@@ -230,10 +263,18 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
+        if stage == Stage::Compute
+            && let Some(Some(prog)) = self.retranslated.lock().unwrap_or_else(|e| e.into_inner()).get(&hash)
+        {
+            return Ok(prog.clone());
+        }
         let Some(entry) = self.entry((hash, stage, USUAL)) else {
             let (code, bindings) = super::own::program(hash, stage).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
             return Ok(Program { code: Code(In::Own(code)), bindings: Arc::new(bindings) });
         };
+        if stage == Stage::Compute && super::soft_rt::on() && dxil_uses_dxr11(&self.code(entry)) {
+            return Err(format!("compute program {hash:016x} requires DXR 1.1 (unavailable in Soft RT mode)"));
+        }
         let bindings = entry.read.get_or_init(|| {
             let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
@@ -264,6 +305,43 @@ impl Pack {
     pub(crate) fn programs(&self) -> impl Iterator<Item = (u64, Stage)> + '_ {
         self.programs.iter().filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
     }
+}
+
+/// Returns true if a DXBC/DXIL container's `SFI0` feature flags require DXR 1.1
+/// (`SHADER_FEATURE_RAYTRACING_TIER_1_1`, bit `0x0010_0000`).
+pub(crate) fn dxil_uses_dxr11(bytes: &[u8]) -> bool {
+    const DXR_1_1: u64 = 0x0010_0000;
+    if bytes.len() < 32 || &bytes[0..4] != b"DXBC" {
+        return false;
+    }
+    let count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    if 32 + count.saturating_mul(4) > bytes.len() {
+        return false;
+    }
+    for i in 0..count {
+        let base = 32 + 4 * i;
+        let off = u32::from_le_bytes([bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]) as usize;
+        if off + 16 > bytes.len() {
+            continue;
+        }
+        if &bytes[off..off + 4] == b"SFI0" {
+            let size = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+            if size >= 8 {
+                let flags = u64::from_le_bytes([
+                    bytes[off + 8],
+                    bytes[off + 9],
+                    bytes[off + 10],
+                    bytes[off + 11],
+                    bytes[off + 12],
+                    bytes[off + 13],
+                    bytes[off + 14],
+                    bytes[off + 15],
+                ]);
+                return flags & DXR_1_1 != 0;
+            }
+        }
+    }
+    false
 }
 
 /// The stage's name in a message.

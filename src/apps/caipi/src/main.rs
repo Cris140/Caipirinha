@@ -5,10 +5,16 @@
 
 mod advisor;
 mod agility;
+mod async_lend;
+mod async_order_ring;
+mod audio_cmd_ring;
+mod buffer_deadline;
 mod census;
 mod copyback;
 mod critcore;
 mod discord;
+#[cfg(test)]
+mod flag_child;
 mod header;
 mod heap_events;
 mod hooks;
@@ -23,10 +29,12 @@ mod native_pack;
 #[cfg(windows)]
 mod nvprofile;
 mod output_live;
+mod phone_exposure;
 mod pieces;
 mod progress;
 mod rain;
 mod record_room;
+mod rt_bvh_pool;
 mod run;
 mod shader;
 mod spinfix;

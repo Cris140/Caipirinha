@@ -51,6 +51,14 @@ impl Met {
 
     /// One with this program.
     pub(super) fn program(&self, stage: u8, hash: u64, code: &[u8]) {
+        if stage == 5 {
+            if super::soft_rt::on() {
+                super::ambient::register(hash, code);
+            }
+            if super::retranslate::wants_or_soft_rt(&self.pack, hash) {
+                self.pack.retranslate_compute(hash, code);
+            }
+        }
         if created::stage(stage).is_some_and(|s| self.pack.has(hash, s)) {
             return;
         }

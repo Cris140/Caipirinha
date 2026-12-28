@@ -97,8 +97,8 @@ const INDEX_CHUNK_RECORDS: usize = 910;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 
-/// Not opened yet, being read, serving, or failed to open (nothing served
-/// or stored).
+/// Not opened yet, being read, serving, or failed to open or closed again
+/// (nothing served or stored).
 const OFF: u8 = 0;
 const LOADING: u8 = 1;
 const READY: u8 = 2;
@@ -215,6 +215,8 @@ struct Entry {
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
+/// The thread that reads the store and then writes it: it has the two files.
+static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -254,9 +256,27 @@ pub(crate) fn open(dir: PathBuf) {
                 }
             }
         });
-    if started.is_err() {
-        STATE.store(FAILED, Release);
+    match started {
+        Ok(thread) => *THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+        Err(_) => STATE.store(FAILED, Release),
     }
+}
+
+/// Lets go of the two files, which one process at a time can have: back from
+/// here, another one can open them. This one serves and stores nothing more,
+/// and what still waits for the writer is not stored.
+pub(crate) fn close() {
+    let Some(thread) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    if let Some(store) = STORE.get() {
+        // Under the queue's lock: the writer looks there before it waits.
+        let queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        WRITING.store(false, Release);
+        drop(queue);
+        store.wake.notify_all();
+    }
+    // (A store still being read is read to its end first.)
+    let _ = thread.join();
+    STATE.store(FAILED, Release);
 }
 
 /// The store's identity: its format and the decoder (its source and
@@ -1644,6 +1664,25 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    /// The only test of the program's own store ([`STORE`]): it is opened once.
+    #[test]
+    fn a_closed_store_can_be_opened_by_another_process() {
+        let dir = TempDir::new("closed");
+        let opened = || load(&Store::new(&dir.0, 64 << 20), &dir.0).map(drop);
+        open(dir.0.clone());
+        while STATE.load(Acquire) == LOADING {
+            std::thread::yield_now();
+        }
+        assert_eq!(STATE.load(Acquire), READY);
+        // ERROR_SHARING_VIOLATION: what a second process met.
+        assert_eq!(opened().expect_err("the store is taken").raw_os_error(), Some(32));
+        close();
+        opened().expect("the store is free");
+        assert_eq!(STATE.load(Acquire), FAILED);
+        // Nothing to let go of any more.
+        close();
     }
 
     #[test]
