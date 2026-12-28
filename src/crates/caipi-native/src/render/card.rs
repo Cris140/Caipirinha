@@ -89,12 +89,18 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    pub(super) vendor: u32,
 }
 
 static CARD: OnceLock<Card> = OnceLock::new();
 
 pub(super) fn get() -> Option<&'static Card> {
     CARD.get()
+}
+
+/// True on NVIDIA GPUs (vendor ID `0x10DE`), or when no card has been registered yet (unit tests).
+pub(super) fn is_nvidia() -> bool {
+    CARD.get().is_none_or(|c| c.vendor == 0x10DE)
 }
 
 /// What this process has of the card's own memory, and how much of it Windows gives it (beyond that, some of it is put away elsewhere).
@@ -196,7 +202,13 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
+    let strayed = super::strayed::bytes();
+    let moved = if strayed < super::strayed::WORTH_A_WORD {
+        String::new()
+    } else {
+        format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20)
+    };
+    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -312,7 +324,7 @@ pub(super) fn set(device: &ID3D12Device, graphics: &ID3D12CommandQueue) -> Resul
     let name = String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned();
     let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
     tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}", said.DedicatedVideoMemory >> 20, version.join("."));
-    let card = Card { device: device.clone(), graphics: graphics.clone(), memory: as_if(said.DedicatedVideoMemory as u64) };
+    let card = Card { device: device.clone(), graphics: graphics.clone(), memory: as_if(said.DedicatedVideoMemory as u64), vendor: said.VendorId };
     IS_SMALL.store(beside(std::env::var("CAIPI_PC_OWN_MEMORY").ok().as_deref(), true, card.memory).1, Relaxed);
     CARD.set(card).map_err(|_| "there is a device already".into())
 }

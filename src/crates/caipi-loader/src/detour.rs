@@ -296,6 +296,28 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe { patch(target, old, &new) }
 }
 
+/// Makes the 5-byte relative jump at `target` (opcode `0xE9` + 32-bit
+/// displacement) jump to `hook` in place of the function it named.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`; `hook`
+/// may be called there and lives as long as the process; no thread is
+/// executing those bytes (they go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0xE9 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = [0xE9u8; 5];
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
 /// near `target` reaches, for a table of the title's moved out of its
 /// image ([`patch`] then aims the instructions that address it). Never

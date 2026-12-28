@@ -214,7 +214,18 @@ impl Tex {
             });
         }
         if f == 0 {
-            f = self.format;
+            // Nerr 7.1 (7c50a66, GPL-3.0-or-later). Storage may be linear even though the title expects sRGB.
+            static SRGB_DEFAULT: OnceLock<bool> = OnceLock::new();
+            let title_fmt = pc_format(self.title.format);
+            f = if asked == 0
+                && self.flags & (TARGET | UNORDERED) == TARGET | UNORDERED
+                && let Some(&(_, plain)) = SRGB.iter().find(|&&(srgb, _)| srgb == title_fmt)
+                && *SRGB_DEFAULT.get_or_init(|| !std::env::var("CAIPI_PC_SRGB_DEFAULT_VIEW").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+            {
+                if unordered { plain } else { title_fmt }
+            } else {
+                self.format
+            };
         }
         if unordered && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == f) {
             f = plain;

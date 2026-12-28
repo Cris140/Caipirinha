@@ -5,7 +5,7 @@
 //! stands for all of them. It ticks once in the length of a frame, counted from its start, so that being late once does not add up; and an event
 //! happens once a tick, so no two waits for the same one end on one tick.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What a wait of the engine's is for: that one counts its frames.
@@ -27,6 +27,22 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
         Some(least) => least,
         None => asked,
     }
+}
+
+/// Adapted from Tequila (bbf5e560) and larp-more-better v0.9.0 (GPL-3.0-or-later):
+/// menus & loading screens cap at 60 FPS by default (`CAIPI_LOADING_FPS=0` disables), leaving gameplay uncapped.
+fn parse_loading_cap(raw: Option<&str>) -> Duration {
+    match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => Duration::ZERO,
+        Some(fps @ 1..=1000) => Duration::from_micros(u64::from((1_000_000 + fps / 2) / fps)),
+        _ => SIXTIETH,
+    }
+}
+
+fn loading_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    let cap = *CAP.get_or_init(|| parse_loading_cap(std::env::var("CAIPI_LOADING_FPS").ok().as_deref()));
+    if !cap.is_zero() && super::frames::on_loading_screen() { cap } else { Duration::ZERO }
 }
 
 struct Clock {
@@ -105,7 +121,7 @@ impl Pace {
             let (now, cap) = (Instant::now(), (self.cap)());
             c.asked = asked;
             c.looks_at(cap, now);
-            let every = length(c.asked, cap);
+            let every = length(c.asked, cap).max(loading_cap());
             c.set(every, now);
             every
         };
@@ -116,12 +132,13 @@ impl Pace {
     pub(super) fn wait(&self, event: u32, milliseconds: u32, how: u32) -> (bool, Option<u64>) {
         let place = (event as usize).min(2);
         let limit = Duration::from_millis(milliseconds.into());
+        let loading = loading_cap();
         let (tick, left, every) = {
             let mut c = self.clock();
             let now = Instant::now();
             let cap = (self.cap)();
             c.looks_at(cap, now);
-            let every = length(c.asked, cap);
+            let every = length(c.asked, cap).max(loading);
             if every != c.every {
                 c.set(every, now);
             }
@@ -130,7 +147,12 @@ impl Pace {
         };
         let came = left <= limit;
         let slept = left.min(limit);
-        sleep(slept);
+        if loading.is_zero() {
+            sleep(slept);
+        } else if !slept.is_zero() {
+            // Leave the CPU to the loading threads instead of spinning.
+            std::thread::sleep(slept);
+        }
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
@@ -237,6 +259,7 @@ mod tests {
 
     #[test]
     fn a_frame_is_counted_where_it_begins() {
+        super::super::frames::set_loading_for_test(false);
         static BEGAN: AtomicU64 = AtomicU64::new(0);
         let p = Pace::new(|| Some(200), |every| {
             assert_eq!(every, 5 * MS);

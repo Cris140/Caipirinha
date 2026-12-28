@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$DirectPlay
 )
 
@@ -17,7 +17,7 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.2.1"
+$LAUNCHER_VERSION   = "v2.3"
 $GITHUB_REPO        = "Cris140/Caipirinha"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"
@@ -7499,20 +7499,52 @@ function Invoke-CaipiAutoUpdate($ReleaseInfo) {
     $bar     = $progWin.FindName('Bar')
     $lblInfo = $progWin.FindName('LblInfo')
 
-    $script:UpdateErr = $null
-    $script:UpdateReady = $false
+    # Estado compartilhado via .Tag da janela/timer (sem .GetNewClosure(), evitando bugs de escopo no PowerShell 5.1)
+    $updOutcome = [hashtable]::Synchronized(@{
+        Ready     = $false
+        Cancelled = $false
+        Error     = $null
+        Dl        = $null
+        ZipUrl    = $ReleaseInfo.ZipUrl
+        ShaUrl    = $ReleaseInfo.ShaUrl
+        ZipName   = $ReleaseInfo.ZipName
+        ZipPath   = $zipPath
+        ExtDir    = $extDir
+        LblStep   = $lblStep
+        LblInfo   = $lblInfo
+        Bar       = $bar
+    })
+    $progWin.Tag = $updOutcome
+
+    $progWin.Add_Closing({
+        param($sender, $e)
+        $out = $sender.Tag
+        if (-not $out) { return }
+        $ctx = $out.Dl
+        if ($ctx -and -not $ctx.State.Done) {
+            $out.Cancelled = $true
+            try { $ctx.Timer.Stop() } catch {}
+            try { $ctx.Ps.Stop() } catch {}
+            try { $ctx.Ps.Dispose(); $ctx.Rs.Close(); $ctx.Rs.Dispose() } catch {}
+            $out.Dl = $null
+        }
+    })
 
     $progWin.Add_ContentRendered({
+        param($sender, $e)
+        $out = $sender.Tag
         $rs = [runspacefactory]::CreateRunspace()
         $rs.Open()
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
         [void]$ps.AddScript({
             param($ZipUrl, $ShaUrl, $ZipPath, $ExtDir, $State)
+            $inStream = $null; $outStream = $null; $resp = $null
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                 $req = [Net.HttpWebRequest]::Create($ZipUrl)
                 $req.UserAgent = 'Caipirinha-Launcher-Updater'
+                $req.AllowAutoRedirect = $true
                 $req.Timeout = 30000
                 $req.ReadWriteTimeout = 60000
                 $resp = $req.GetResponse()
@@ -7531,9 +7563,9 @@ function Invoke-CaipiAutoUpdate($ReleaseInfo) {
                         $State.Info = ("{0:N1} MB baixados..." -f ($readTotal / 1MB))
                     }
                 }
-                $outStream.Close()
-                $inStream.Close()
-                $resp.Close()
+                $outStream.Close(); $outStream = $null
+                $inStream.Close(); $inStream = $null
+                $resp.Close(); $resp = $null
 
                 if ($ShaUrl) {
                     $State.Step = 'Verificando integridade (SHA-256)...'
@@ -7562,13 +7594,22 @@ function Invoke-CaipiAutoUpdate($ReleaseInfo) {
                 }
                 $State.Done = $true
             } catch {
-                $State.Error = $_.Exception.Message
+                $msg = $_.Exception.Message
+                if ($_.Exception.InnerException -and $_.Exception.InnerException.Message -and ($msg -notlike "*$($_.Exception.InnerException.Message)*")) {
+                    $msg = "$msg ($($_.Exception.InnerException.Message))"
+                }
+                if (-not $msg) { $msg = "$_" }
+                $State.Error = $msg
                 $State.Done = $true
+            } finally {
+                if ($outStream) { try { $outStream.Close() } catch {} }
+                if ($inStream)  { try { $inStream.Close() } catch {} }
+                if ($resp)      { try { $resp.Close() } catch {} }
             }
-        }).AddArgument($ReleaseInfo.ZipUrl).AddArgument($ReleaseInfo.ShaUrl).AddArgument($zipPath).AddArgument($extDir)
+        }).AddArgument($out.ZipUrl).AddArgument($out.ShaUrl).AddArgument($out.ZipPath).AddArgument($out.ExtDir)
 
         $state = [hashtable]::Synchronized(@{
-            Step = "Baixando $($ReleaseInfo.ZipName)..."
+            Step = "Baixando $($out.ZipName)..."
             Info = 'Iniciando download...'
             Percent = 0
             Indeterminate = $false
@@ -7580,12 +7621,16 @@ function Invoke-CaipiAutoUpdate($ReleaseInfo) {
 
         $timer = New-Object System.Windows.Threading.DispatcherTimer
         $timer.Interval = [TimeSpan]::FromMilliseconds(150)
-        $script:UpdDl = @{
+        $ctx = @{
             Timer = $timer; Ps = $ps; Rs = $rs; Async = $async; State = $state
-            ProgWin = $progWin; LblStep = $lblStep; LblInfo = $lblInfo; Bar = $bar
+            ProgWin = $sender; Outcome = $out
+            LblStep = $out.LblStep; LblInfo = $out.LblInfo; Bar = $out.Bar
         }
+        $out.Dl = $ctx
+        $timer.Tag = $ctx
         $timer.Add_Tick({
-            $ctx = $script:UpdDl
+            param($tsender, $te)
+            $ctx = $tsender.Tag
             if (-not $ctx) { return }
             $st = $ctx.State
             $ctx.LblStep.Text = $st.Step
@@ -7596,22 +7641,27 @@ function Invoke-CaipiAutoUpdate($ReleaseInfo) {
                 $ctx.Timer.Stop()
                 try { $ctx.Ps.EndInvoke($ctx.Async) } catch {}
                 try { $ctx.Ps.Dispose(); $ctx.Rs.Close(); $ctx.Rs.Dispose() } catch {}
-                $script:UpdateErr = $st.Error
-                $script:UpdateReady = (-not $st.Error)
-                $w = $ctx.ProgWin
-                $script:UpdDl = $null
-                $w.Close()
+                $ctx.Outcome.Error = $st.Error
+                $ctx.Outcome.Ready = (-not $st.Error)
+                $ctx.Outcome.Dl = $null
+                $tsender.Tag = $null
+                $ctx.ProgWin.Close()
             }
         })
         $timer.Start()
-    }.GetNewClosure())
+    })
 
     $progWin.ShowDialog() | Out-Null
 
-    if (-not $script:UpdateReady) {
+    if ($updOutcome.Cancelled) {
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        return
+    }
+    if (-not $updOutcome.Ready) {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        $errDetail = if ($updOutcome.Error) { $updOutcome.Error } else { 'O processo foi interrompido antes de concluir o download.' }
         [System.Windows.MessageBox]::Show(
-            "Não foi possível concluir a atualização:`n$($script:UpdateErr)",
+            "Não foi possível concluir a atualização:`n$errDetail",
             "Atualização do Caipirinha", "OK", "Error"
         ) | Out-Null
         return
@@ -7650,30 +7700,30 @@ Start-Sleep -Milliseconds 300
 foreach ($topFile in @('Launcher.exe', 'LEIA-ME.txt')) {
     $sf = Join-Path $SrcTop $topFile
     if (Test-Path -LiteralPath $sf) {
-        Copy-Item -LiteralPath $sf -Destination (Join-Path $DstTop $topFile) -Force
+        $df = Join-Path $DstTop $topFile
+        for ($try = 0; $try -lt 8; $try++) {
+            try {
+                Copy-Item -LiteralPath $sf -Destination $df -Force -ErrorAction Stop
+                break
+            } catch {
+                Start-Sleep -Milliseconds 300
+            }
+        }
     }
 }
 if (Test-Path -LiteralPath $Relaunch) {
     Start-Process -FilePath $Relaunch -WorkingDirectory (Split-Path $Relaunch -Parent)
 } else {
     $psScript = Join-Path $DstApp 'launcher.ps1'
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-STA','-File',$psScript) -WorkingDirectory $DstApp
+    Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$psScript`"" -WorkingDirectory $DstApp
 }
 Start-Sleep -Seconds 2
 Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
 '@
-    [IO.File]::WriteAllText($applyScript, $applyCode, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($applyScript, $applyCode, [Text.UTF8Encoding]::new($true))
 
-    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $applyScript,
-        '-WaitPid', $PID,
-        '-SrcApp', $srcAppDir,
-        '-DstApp', $LauncherRoot,
-        '-SrcTop', $srcTopDir,
-        '-DstTop', $topTargetDir,
-        '-Relaunch', $relaunchExe,
-        '-WorkDir', $workDir
-    ) | Out-Null
+    $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$applyScript`" -WaitPid $PID -SrcApp `"$srcAppDir`" -DstApp `"$LauncherRoot`" -SrcTop `"$srcTopDir`" -DstTop `"$topTargetDir`" -Relaunch `"$relaunchExe`" -WorkDir `"$workDir`""
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $argLine | Out-Null
 
     $window.Close()
 }

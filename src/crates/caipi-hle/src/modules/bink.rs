@@ -85,8 +85,34 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 /// `open_flags`: the movie starts over after its last frame.
 const WILL_LOOP: u32 = 0x80;
 
+/// Limited range black. Colour planes of zeros decode to green.
+const BLACK_Y: u8 = 16;
+const BLACK_CHROMA: u8 = 128;
+
+/// `BINKPLANE`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BinkPlane {
+    buffer: usize,
+    allocate: u32,
+    pitch: u32,
+}
+
+/// `BINKFRAMEBUFFERS`: up to three sets of planes, Y, Cr, Cb, alpha and HDR each.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FrameBuffers {
+    sets: u32,
+    y_size: [u32; 2],
+    chroma_size: [u32; 2],
+    _current: u32,
+    planes: [[BinkPlane; 5]; 3],
+}
+const _: () = assert!(std::mem::offset_of!(FrameBuffers, planes) == 0x18);
+const _: () = assert!(size_of::<FrameBuffers>() == 0x108);
+
 /// The wrapped exports, in the order of [`WRAPPERS`].
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -96,12 +122,14 @@ const NAMES: [&str; 9] = [
     "BinkDoFrameAsyncWait",
     "BinkNextFrame",
     "BinkGoto",
+    "BinkRegisterFrameBuffers",
 ];
 const CLOSE: usize = 0;
+const REGISTER: usize = 9;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
-const WRAPPERS: [Export; 9] = [
+const WRAPPERS: [Export; 10] = [
     close,
     wait,
     should_skip,
@@ -111,10 +139,11 @@ const WRAPPERS: [Export; 9] = [
     do_frame_async_wait,
     next_frame,
     goto,
+    register_frame_buffers,
 ];
 
 /// The DLL's own address of each wrapped export (0 until bound).
-static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static ORIGINALS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
@@ -137,23 +166,41 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     wrap_with(mode, dll, name, address)
 }
 
+fn film_black_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("CAIPI_FILM_BLACK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if !is_bink || address == 0 {
         return address;
     }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
         return address;
     };
+    if i == REGISTER {
+        if !film_black_on() {
+            return address;
+        }
+    } else if mode == Mode::Off {
+        return address;
+    }
     // One Bink DLL: the wrappers call the first one's exports.
     let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
     if first.is_err_and(|bound| bound != address) {
         tracing::warn!(dll, name, "a second Bink DLL: its movies are not skipped");
         return address;
     }
-    MODE.store(mode as u8, Ordering::Relaxed);
+    if mode != Mode::Off {
+        MODE.store(mode as u8, Ordering::Relaxed);
+    }
     WRAPPERS[i] as usize
 }
 
@@ -245,6 +292,55 @@ wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
 wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
+
+/// The planes to fill with broadcast black so undecoded videos/TVs never show bright green.
+/// Adapted from Tequila (3efb515e) and larp-more-better v0.8.0 (GPL-3.0-or-later).
+unsafe fn black_planes(movie: *const Movie, buffers: *const FrameBuffers) -> Option<Vec<(usize, usize, u8)>> {
+    if movie.is_null() || buffers.is_null() {
+        return None;
+    }
+    // SAFETY: by contract; neither has to be aligned for this.
+    let (width, height, given) = unsafe { ((*movie).width, (*movie).height, buffers.read_unaligned()) };
+    let near = |is: u32, wanted: u32| (wanted..=wanted.saturating_add(256)).contains(&is);
+    let half = |all: u32| (all / 2).max(1);
+    let sound = (1..=8192).contains(&width)
+        && (1..=8192).contains(&height)
+        && (1..=given.planes.len() as u32).contains(&given.sets)
+        && near(given.y_size[0], width)
+        && near(given.y_size[1], height)
+        && near(given.chroma_size[0], half(width))
+        && near(given.chroma_size[1], half(height));
+    if !sound {
+        return None;
+    }
+    let mut out = Vec::new();
+    for set in &given.planes[..given.sets as usize] {
+        for (plane, [w, h], value) in [
+            (set[0], given.y_size, BLACK_Y),
+            (set[1], given.chroma_size, BLACK_CHROMA),
+            (set[2], given.chroma_size, BLACK_CHROMA),
+        ] {
+            if plane.allocate == 0 || plane.buffer == 0 {
+                continue;
+            }
+            if plane.buffer < 0x1_0000 || !(w..=(w * 4).max(w + 256)).contains(&plane.pitch) {
+                return None;
+            }
+            out.push((plane.buffer, plane.pitch as usize * h as usize, value));
+        }
+    }
+    Some(out)
+}
+
+extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, c: usize, d: usize) -> usize {
+    // SAFETY: the title's own arguments; its planes belong to Bink from this call on.
+    unsafe {
+        for (at, bytes, value) in black_planes(movie, buffers as *const FrameBuffers).unwrap_or_default() {
+            std::ptr::write_bytes(at as *mut u8, value, bytes);
+        }
+    }
+    forward(REGISTER, movie, buffers, c, d)
+}
 
 /// Resolves through `inner`, binding the title's Bink exports to the
 /// wrappers above when `CAIPI_SKIP_BINK` asks for it.

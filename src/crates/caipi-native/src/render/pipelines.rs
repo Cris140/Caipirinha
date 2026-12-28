@@ -36,6 +36,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
+use super::broken::Broken;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
@@ -100,8 +101,19 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// Since when a thread makes it, by [`clock`]. 0: none does.
+    since: AtomicU64,
     /// Cached `ExecuteIndirect` multidraw command signatures indexed by [`super::multidraw::DrawKind`].
     multidraw: [OnceLock<Option<Arc<super::multidraw::BatchSig>>>; 3],
+}
+
+/// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
+const STUCK: Duration = Duration::from_secs(30);
+
+/// Milliseconds, and never few.
+fn clock() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 3_600_000
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -252,6 +264,22 @@ impl Made {
         self.state()
     }
 
+    /// Whether it is there after a wait of up to `most`, which ends early where the driver is [`Self::stuck`] at it.
+    pub(super) fn comes(&self, most: Duration) -> bool {
+        let began = Instant::now();
+        let mut done = lock(&self.done);
+        while !*done && !self.is_stuck() {
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            // (Nobody says when it is stuck.)
+            done = self.told.wait_timeout(done, left.min(Duration::from_secs(1))).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        drop(done);
+        self.state().is_some()
+    }
+
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
         self.finish_with(result, None);
@@ -260,6 +288,7 @@ impl Made {
     /// `wide`: [`State::wide`].
     fn finish_with(&self, result: Result<ID3D12PipelineState, String>, wide: Option<ID3D12PipelineState>) {
         let mut done = lock(&self.done);
+        self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
                 let state = State { state, wide, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
@@ -273,7 +302,21 @@ impl Made {
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin(&self) -> bool {
-        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
+        let begins = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok();
+        if begins {
+            self.since.store(clock(), Ordering::Release);
+        }
+        begins
+    }
+
+    fn is_stuck(&self) -> bool {
+        let since = self.since.load(Ordering::Acquire);
+        since != 0 && clock().saturating_sub(since) > STUCK.as_millis() as u64
+    }
+
+    /// The driver has been at it for so long that it may never be done with it. Then what it is.
+    pub(super) fn stuck(&self) -> Option<String> {
+        self.is_stuck().then(|| self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
@@ -325,6 +368,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            since: AtomicU64::new(0),
             multidraw: [const { OnceLock::new() }; 3],
         }
     }
@@ -378,6 +422,8 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
+    /// Pipelines this driver's compiler crashes on ([`Pipelines::without`]).
+    broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
     formats: Formats,
@@ -436,6 +482,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
+            broken: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
             formats: Formats::of(device),
             all: Mutex::default(),
@@ -470,6 +517,18 @@ impl Pipelines {
             let _ = self.shared.finished.set(finished);
         }
         self
+    }
+
+    /// Pipelines on `broken` are not compiled any more.
+    pub(super) fn without(self, broken: Option<Broken>) -> Self {
+        if let Some(broken) = broken {
+            let _ = self.shared.broken.set(broken);
+        }
+        self
+    }
+
+    pub(super) fn broken(&self) -> Option<&Broken> {
+        self.shared.broken.get()
     }
 
     /// Keeps so many states instead of [`KEPT`].
@@ -519,18 +578,24 @@ impl Pipelines {
 impl Pipelines {
     /// Sees to it that what the driver makes of a pipeline is kept on disk, and holds it nowhere else. `Ok(false)`: it was there.
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
-        let s = &*self.shared;
-        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get())
+        self.keep_told(of, quad, &mut |_, _| {})
     }
 
-    /// What [`Self::keep`] has to do for a pipeline.
-    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
+    /// Like [`Self::keep`], telling `begins` the name and description before the driver compiles it.
+    pub(super) fn keep_told(&self, of: &Pipeline, quad: bool, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let s = &*self.shared;
+        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
+        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get(), s.broken.get(), begins)
+    }
+
+    /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
+    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
         let (first, pixel) = recipe.programs.code(&s.pack, slim::NARROW.on()).map_err(|why| format!("{}: {why}", recipe.programs))?;
-        Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
+        let name = recipe.name_with(&first, pixel.as_deref());
+        Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -821,7 +886,7 @@ impl Shared {
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let turns = slim::NARROW.takes_turns();
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), turns || slim::NARROW.on());
+        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), turns || slim::NARROW.on());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -844,7 +909,7 @@ impl Shared {
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         // (Where the two ways to hand on values take turns, both are there from the beginning.)
-        let wide = if there && turns && recipe.programs.narrow(&self.pack) { recipe.make(&self.device, &self.pack, self.compiled.as_ref(), false).ok() } else { None };
+        let wide = if there && turns && recipe.programs.narrow(&self.pack) { recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), false).ok() } else { None };
         made.finish_with(result, wide.map(|(state, _)| state));
         if there {
             lock(&self.there).push(made.clone());
@@ -882,6 +947,8 @@ pub(super) enum Missing {
     /// The first half is kept ([`Compiled`]), the other is not there for this program ([`Finished`]).
     Rest,
     Whole,
+    /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
+    Never,
 }
 
 /// A pipeline made for [`super::trial`]: how long that took, and what the driver was given for it, if anything.
@@ -1048,11 +1115,14 @@ fn named() -> bool {
 
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, narrow: bool) -> Result<(ID3D12PipelineState, bool), String> {
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, narrow: bool) -> Result<(ID3D12PipelineState, bool), String> {
         let make = || {
             let (first, pixel) = self.programs.code(pack, narrow)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             let name = self.name_with(&first, pixel.as_deref());
+            if self.lasting && broken.is_some_and(|b| b.has(name)) {
+                return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
+            }
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             if let Some(blob) = compiled.get(name) {
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
                     return Ok((state, true));
@@ -1065,24 +1135,34 @@ impl Recipe {
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
-    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
+            _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
             (false, _) => Missing::Whole,
         }
     }
 
-    /// Has the driver do what is missing. `Ok(false)`: nothing was.
-    fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        let keep = || {
+    /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
+    fn keep(
+        &self,
+        device: &ID3D12Device2,
+        pack: &Pack,
+        compiled: &Compiled,
+        finished: Option<&Finished>,
+        broken: Option<&Broken>,
+        begins: &mut dyn FnMut(Name, &dyn std::fmt::Display),
+    ) -> Result<bool, String> {
+        let mut keep = || {
             let (first, pixel) = self.programs.code(pack, slim::NARROW.on())?;
             let name = self.name_with(&first, pixel.as_deref());
-            let missing = self.missing(name, compiled, finished);
-            if missing == Missing::Nothing {
+            let missing = self.missing(name, compiled, finished, broken);
+            if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
+            begins(name, &self.programs);
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
             if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
@@ -1112,6 +1192,8 @@ impl Recipe {
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
+        #[cfg(test)]
+        super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
         let made = self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })?;
         if named() {

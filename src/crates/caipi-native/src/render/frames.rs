@@ -14,6 +14,7 @@ const SAID: Duration = Duration::from_secs(5);
 
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+static ON_LOADING: AtomicBool = AtomicBool::new(false);
 
 /// At most so many frames a second; none: as many as the engine likes.
 pub(super) fn most() -> Option<u32> {
@@ -30,6 +31,16 @@ pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
 }
 
+/// True while menus, intros, or loading screens are showing (< 1000 draws in the latest frame).
+pub(super) fn on_loading_screen() -> bool {
+    ON_LOADING.load(Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn set_loading_for_test(on: bool) {
+    ON_LOADING.store(on, Relaxed);
+}
+
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     let number = BEGUN.fetch_add(1, Relaxed) + 1;
@@ -42,7 +53,10 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
+    let this_frame = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
+    let world = this_frame >= WORLD;
+    ON_LOADING.store(!world, Relaxed);
+    if world {
         IN_THE_WORLD.store(true, Relaxed);
     }
 }

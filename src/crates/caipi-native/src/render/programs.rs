@@ -184,10 +184,16 @@ impl Programs {
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && made.comes(self.wait);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
+            if let Some(of) = made.stuck() {
+                self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
+            } else if let Some(why) = made.failed() {
+                // (Whoever asks only once would else never hear why.)
+                self.say(why);
+            }
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)

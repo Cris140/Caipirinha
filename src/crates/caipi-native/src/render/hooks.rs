@@ -1043,7 +1043,7 @@ impl State {
             all.push(format!("PC renderer: {}", self.stock.line()));
             all.push(format!("PC renderer: {}", self.turns.line()));
         }
-        all.extend([crate::system::line(), crate::engine::order::line()].into_iter().flatten().chain(crate::engine::jobs::lines()));
+        all.extend([crate::system::line(), crate::engine::order::line(), crate::engine::object_room::line()].into_iter().flatten().chain(crate::engine::jobs::lines()));
         if let Some(clock) = clock::running() {
             all.push(format!("PC renderer: {}", clock.line()));
         }
@@ -1274,6 +1274,9 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         caipi_loader::call_site(base + place::DESCRIBE_DRAW_CALLED, &place::DESCRIBE_DRAW_CALL, draw_described as *const () as usize)
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
+        if let Err(why) = super::rays_room::install(base) {
+            tracing::warn!(why, "PC renderer: RT reflection room patch skipped");
+        }
         on256::install(base)?;
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());

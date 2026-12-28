@@ -14,7 +14,13 @@ const TEXELS: u64 = 1 << 27;
 const INTEGER: u32 = 1 << 31;
 const SIGNED: u32 = 1 << 30;
 /// Bytes a typed view shows past its last element, as on the console (whose buffers end on whole pages; the sky's tile lists read there).
+/// Only one that is read: here another buffer may lie behind it, and what a program writes there is lost to that one.
 const SLACK: u64 = 4096;
+
+/// [`SLACK`] in texels of a view.
+fn slack(unordered: bool, texel: u32) -> u64 {
+    if unordered { 0 } else { SLACK / u64::from(texel) }
+}
 
 /// Bytes of a texel, for the formats buffers are read in (0: none of them).
 pub(crate) fn texel_bytes(format: u32) -> u32 {
@@ -143,11 +149,11 @@ pub(crate) struct BufferView {
 }
 
 impl BufferView {
-    /// The bytes of them that are the title's view (a typed one shows some more).
+    /// The bytes of them that are the title's view (a typed one that is only read shows some more).
     pub(crate) fn own_bytes(&self) -> u64 {
         match self.form {
             Form::Raw => self.bytes(),
-            Form::Typed { texel, .. } => self.bytes().saturating_sub(SLACK / u64::from(texel) * u64::from(texel)).max(u64::from(texel)),
+            Form::Typed { texel, .. } => self.bytes().saturating_sub(slack(self.unordered, texel) * u64::from(texel)).max(u64::from(texel)),
         }
     }
     /// The bytes the card may read or write through it.
@@ -225,7 +231,7 @@ pub(crate) fn buffer(words: &[u32; 10], unordered: bool, memory: u64) -> Result<
         unordered,
         form: Form::Typed { format, texel },
         address: start,
-        count: (count + SLACK / u64::from(texel)).min(TEXELS) as u32,
+        count: (count + slack(unordered, texel)).min(TEXELS) as u32,
         shift: 0,
         stride: texel | number_kind(format),
     })

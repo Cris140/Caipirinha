@@ -47,7 +47,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{
-    Change, DetourError, MAX_DISPLACED, call_site, call_stub, detour, jump_stub, near_data, patch, patch_all, place_stub, replace, transfer,
+    Change, DetourError, MAX_DISPLACED, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, patch_all, place_stub, replace, transfer,
 };
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

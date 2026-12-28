@@ -459,6 +459,8 @@ pub fn run(
     // A race of the title's in its sound mixer, in both renderers.
     crate::mix_effects::install(&hash, image.base());
     // Direct guest CPU micro-architectural patches to the engine:
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { caipi_hle::color_filter::install(&hash, image.base()) };
     // byte-verified, opt-in per switch; skipped completely if none is enabled.
     if title_opt_requested(|key| std::env::var(key).ok()) {
         crate::title_opt::install(&hash, image.base(), image.info());

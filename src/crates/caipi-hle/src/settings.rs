@@ -362,6 +362,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::ColorFilter => parse_scale_env(&text, 0.0, 1.0),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -413,6 +414,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::ColorFilter => crate::color_filter::set(value.map(|v| v as f32)),
         Target::FastSimulation => crate::fast_simulation::set(value),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
@@ -495,6 +497,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralRendering | Target::NeuralRenderingScale => caipi_gpu::dlss::nr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::ColorFilter => crate::color_filter::status(),
         Target::FastSimulation => crate::fast_simulation::status(),
         Target::Language
         | Target::FirstPerson
@@ -928,6 +931,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::FastSimulation
             | Target::Language => None,
         }
@@ -985,6 +989,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::FastSimulation
             | Target::Language => {}
         }

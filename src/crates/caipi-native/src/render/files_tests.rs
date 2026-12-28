@@ -1,5 +1,6 @@
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;

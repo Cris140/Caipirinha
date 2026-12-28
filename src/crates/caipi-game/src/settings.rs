@@ -85,6 +85,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`caipi_hle::population`).
     TrafficDensity,
+    /// How much of the title's warm yellow-green tint stays, 0 to 1 (`caipi_hle::color_filter`).
+    ColorFilter,
     /// What the title may update less often than it does (`caipi_hle::fast_simulation`):
     /// 0 nothing, 1 what is neither seen nor close, 2 also what is far, small or still.
     FastSimulation,
@@ -132,7 +134,7 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::ScreenEffect(_) => Some("on"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter => Some("100%"),
         }
     }
 
@@ -162,6 +164,7 @@ impl Target {
             | Target::ScreenEffect(_)
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::FastSimulation
             | Target::Language => false,
         }
@@ -652,6 +655,20 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("CAIPI_HEAT_HAZE"),
+    },
+    Setting {
+        key: "yellow_filter",
+        page: Page::Picture,
+        label: "Yellow filter",
+        about: "How much of the game's warm yellow-green tint stays. 100% is the game's own look, 0% has none. (1.0.2.1)",
+        target: Target::ColorFilter,
+        choices: &[
+            c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+            c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+            c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+        ],
+        when: When::Now,
+        env: Some("CAIPI_YELLOW_FILTER"),
     },
     Setting {
         key: "draw_scale",

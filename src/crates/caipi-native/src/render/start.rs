@@ -1,12 +1,13 @@
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 
 use super::ahead::{self, Drawn, Lists, Wanted};
+use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
 use super::device::{self, Device, Parts};
@@ -94,6 +95,13 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, places: &P
     }
 }
 
+/// The pipelines this driver's compiler crashes on, as far as that is known. The log names them.
+pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Broken> {
+    let broken = Broken::open(folder?, &compiled::card(device).ok()?);
+    broken.say();
+    Some(broken)
+}
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
@@ -112,7 +120,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .filter(|(p, _)| !p.compute.is_some_and(|h| super::retranslate::wants_or_soft_rt(&pack, h)))
         .collect();
     let most = std::env::var("CAIPI_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
+    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref()));
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -150,7 +158,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     };
     {
         let f = files.clone();
-        thread("pc-files".into(), Box::new(move || f.work()))?;
+        thread("pc-files".into(), Box::new(move || {
+            // SAFETY: this thread's own priority; stays ahead of the engine's spinning workers.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            f.work();
+        }))?;
     }
     for i in 0..LOAD_THREADS {
         let f = files.clone();
@@ -172,8 +184,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());
-        thread("pc-memory".into(), Box::new(move || r.space.work()))?;
-        thread("pc-mapping".into(), Box::new(move || mapper.work()))?;
+        thread("pc-memory".into(), Box::new(move || {
+            // SAFETY: this thread's own priority; stays ahead of the engine's spinning workers.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            r.space.work();
+        }))?;
+        thread("pc-mapping".into(), Box::new(move || {
+            // SAFETY: this thread's own priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            mapper.work();
+        }))?;
     }
     {
         let (r, lists) = (r.clone(), lists.clone());

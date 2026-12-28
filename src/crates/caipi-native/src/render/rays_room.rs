@@ -1,0 +1,206 @@
+//! Room for ray-tracing structures below Ultra (`CAIPI_RT_ROOM`, default on; `0` keeps engine defaults).
+//!
+//! Levels 1 and 2 get 384 new entries per frame and 500 MiB from the engine, where Ultra (level 3)
+//! gets 1,024 and 700 MiB. In busy streets at high resolutions, what comes last gets no entry and
+//! its shadow arrives late or flickers. On cards with >= 9 GiB VRAM, levels 1 and 2 receive Ultra's
+//! pool budget while preserving their own [`WAY`] byte (so detailed-model policy is unchanged).
+//!
+//! Level 0 (Low, what Series S has) keeps its pool, but gets level 1's room for the corners of moving objects ([`CORNERS`]).
+//! Low has room for 1,048,576 corners, Medium and High for three times that, Ultra for six.
+//!
+//! Adapted from Tequila (recompdev/tequila, GPL-3.0-or-later, commit f98d88b1), Nerr 7.1 (5bf70b4), and Fidelity-Hustler (c87610f7).
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+const SETUP: usize = 0x0325_E740;
+const CALL: usize = 0x00BF_B0D8;
+const CALL_BYTES: [u8; 5] = [0xE8, 0x63, 0x36, 0x66, 0x02];
+/// A byte `SETUP` writes for level 3 alone: whether an object may use its detailed model for rays.
+const WAY: usize = 0x0840_D8E2;
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// For how many corners of moving objects a frame has room, and how many are taken in this one so far.
+const CORNERS: usize = 0x0842_07DC;
+const CORNERS_TAKEN: usize = 0x0840_D90C;
+/// Takes them: `(corners, geometries) -> whether there was room`.
+const TAKE_CORNERS: usize = 0x0007_51C0;
+/// The room at Low, and at Medium and High.
+const LOW: u32 = 0x10_0000;
+const MEDIUM: u32 = 0x30_0000;
+/// What makes it safe to change: the two numbers `SETUP` writes, the two buffers made from them, who asks for room, and who counts what is taken.
+const CORNERS_CODE: &[(usize, &[u8])] = &[
+    (0x0325_E759, &[0xC7, 0x05, 0x79, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x10, 0x00]),
+    (0x0325_E7D0, &[0xC7, 0x05, 0x02, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x30, 0x00]),
+    (0x00BF_B18E, &[0x8B, 0x15, 0x48, 0x56, 0x82, 0x07]),
+    (0x00BF_B1FC, &[0x8B, 0x1D, 0xDA, 0x55, 0x82, 0x07]),
+    (TAKE_CORNERS, &[0x03, 0x0D, 0x46, 0x87, 0x39, 0x08, 0x8B, 0x05, 0x10, 0xB6, 0x3A, 0x08, 0x39, 0xC1, 0x76, 0x08, 0x89, 0x05, 0x36, 0x87, 0x39, 0x08]),
+    (0x04EE_032A, &[0x8B, 0x3D, 0xDC, 0xD5, 0x52, 0x03]),
+    (0x04EE_03B0, &[0x03, 0x7E, 0x1C, 0x89, 0x3D, 0x53, 0xD5, 0x52, 0x03]),
+];
+/// All of [`CORNERS_CODE`] is there.
+static CORNERS_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// The room for corners at `level`, where the engine has `own`.
+fn corners(level: u32, own: u32) -> u32 {
+    if level == 0 && own == LOW { MEDIUM } else { own }
+}
+
+/// How full the room for corners gets. It is looked at where structures of instances are built, behind the frame's objects.
+#[derive(Default)]
+pub(in crate::render) struct Fill {
+    looks: AtomicU64,
+    full: AtomicU64,
+    most: AtomicU32,
+    room: AtomicU32,
+}
+
+impl Fill {
+    /// # Safety
+    /// The retail image is mapped at `base`.
+    pub(in crate::render) unsafe fn look(&self, base: usize) {
+        if CORNERS_KNOWN.load(Ordering::Acquire) {
+            // SAFETY: two numbers of the engine's, whose code is known.
+            let [taken, room] = unsafe { [CORNERS_TAKEN, CORNERS].map(|at| ((base + at) as *const u32).read_volatile()) };
+            self.saw(taken, room);
+        }
+    }
+
+    fn saw(&self, taken: u32, room: u32) {
+        if room == 0 {
+            return;
+        }
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        // (What did not fit has filled it up: see above.)
+        self.full.fetch_add((taken >= room).into(), Ordering::Relaxed);
+        self.most.fetch_max(taken, Ordering::Relaxed);
+        self.room.store(room, Ordering::Relaxed);
+    }
+
+    /// For the counters' line; nothing before the first look.
+    pub(super) fn line(&self) -> String {
+        let looks = self.looks.load(Ordering::Relaxed);
+        if looks == 0 {
+            return String::new();
+        }
+        let [most, room] = [&self.most, &self.room].map(|n| n.load(Ordering::Relaxed));
+        format!("; corners of moving objects: at most {most} of {room} in a frame, full at {} of {looks} looks", self.full.load(Ordering::Relaxed))
+    }
+}
+
+/// Whether `level` gets Ultra's room on a card with `card` bytes of VRAM.
+fn roomy(level: u32, card: u64, asked: Option<&str>) -> bool {
+    matches!(level, 1 | 2)
+        && match asked.map(str::trim) {
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+            Some("1") => true,
+            _ => card >= 9 << 30,
+        }
+}
+
+/// Calls `original(level)`, then if `roomy` applies level 3's pool budget while keeping `level`'s `WAY`.
+///
+/// # Safety
+/// `way` must point to the engine's `WAY` byte.
+unsafe fn sized(level: u32, roomy: bool, way: *mut u8, original: impl Fn(u32)) {
+    original(level);
+    if roomy {
+        // SAFETY: by contract.
+        let own = unsafe { way.read() };
+        original(3);
+        // SAFETY: by contract.
+        unsafe { way.write(own) };
+    }
+}
+
+unsafe extern "system" fn setup(level: u32) {
+    let base = IMAGE.load(Ordering::Acquire);
+    // SAFETY: the engine function whose call site we replaced.
+    let original: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(base + SETUP) };
+    let mem = super::card::get().map_or(0, |c| c.memory);
+    let is_roomy = roomy(level, mem, std::env::var("CAIPI_RT_ROOM").ok().as_deref());
+    // SAFETY: `base + WAY` is verified retail build address.
+    unsafe { sized(level, is_roomy, (base + WAY) as *mut u8, |lvl| original(lvl)) };
+    if is_roomy {
+        tracing::info!("the engine: BVH level {level} received Ultra's pool budget (1024 new/frame, 700 MiB)");
+    }
+    if CORNERS_KNOWN.load(Ordering::Acquire) {
+        let room = (base + CORNERS) as *mut u32;
+        // SAFETY: the number `original` has just written, on its thread; the buffers are made from it after this call.
+        unsafe {
+            let own = room.read();
+            let now = corners(level, own);
+            if now != own {
+                room.write(now);
+                tracing::info!("the engine: structures for rays at Low have room for {now} corners of moving objects a frame, as at Medium (it had {own})");
+            }
+        }
+    }
+}
+
+/// Replaces the single call to `SETUP` at `CALL` so levels 1 and 2 get Ultra's room on 9 GiB+ GPUs, and Low keeps Medium's corner budget.
+///
+/// # Safety
+/// The retail image is mapped at `base` and has not started yet.
+pub(in crate::render) unsafe fn install(base: usize) -> Result<(), String> {
+    let at = base + CALL;
+    // SAFETY: retail image mapped at `base`, single-threaded before game start.
+    let actual: [u8; 5] = unsafe { (at as *const [u8; 5]).read_unaligned() };
+    if actual != CALL_BYTES {
+        return Err(format!("RT room: unexpected call bytes at +{CALL:#x}: {actual:02x?}"));
+    }
+    IMAGE.store(base, Ordering::Release);
+    // SAFETY: the same.
+    let other = CORNERS_CODE.iter().find(|(rva, code)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != *code);
+    if let Some((rva, _)) = other {
+        tracing::warn!("RT room: corners of moving objects keep the engine's room, other code at +{rva:#x}");
+    }
+    CORNERS_KNOWN.store(other.is_none(), Ordering::Release);
+    // SAFETY: verified call bytes and unstarted image; `call_site` handles >2 GiB trampolines.
+    unsafe { caipi_loader::call_site(at, &CALL_BYTES, setup as *const () as usize) }
+        .map_err(|e| format!("RT room: hook at +{CALL:#x}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_below_ultra_get_ultra_room_without_changing_way() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!([0, 1, 2, 3, 4].map(|l| roomy(l, 16 * GIB, None)), [false, true, true, false, false]);
+        assert_eq!([None, Some("0"), Some(" 1 ")].map(|a| roomy(2, 8 * GIB, a)), [false, false, true]);
+        assert!(!roomy(2, 24 * GIB, Some("0")));
+        assert_eq!(
+            CALL + 5 + u32::from_le_bytes(CALL_BYTES[1..].try_into().unwrap()) as usize,
+            SETUP
+        );
+        for (level, is_roomy, want_size, want_way) in [(2, false, 500, 0u8), (2, true, 700, 0), (3, false, 700, 1)] {
+            let (size, mut way) = (std::cell::Cell::new(0), 9u8);
+            let ptr = &raw mut way;
+            // SAFETY: local byte pointer.
+            unsafe {
+                sized(level, is_roomy, ptr, |l| {
+                    size.set(if l == 3 { 700 } else { 500 });
+                    ptr.write(u8::from(l == 3));
+                });
+            }
+            assert_eq!((size.get(), way), (want_size, want_way));
+        }
+    }
+
+    #[test]
+    fn low_alone_gets_mediums_room_for_corners() {
+        assert_eq!([0, 1, 2, 3, 4].map(|level| corners(level, LOW)), [MEDIUM, LOW, LOW, LOW, LOW]);
+        // Nothing but the engine's own number is changed, so never to a smaller one.
+        assert_eq!([0, MEDIUM, 0x60_0000].map(|own| corners(0, own)), [0, MEDIUM, 0x60_0000]);
+    }
+
+    #[test]
+    fn the_line_says_how_full_the_room_for_corners_was() {
+        let fill = Fill::default();
+        assert_eq!(fill.line(), "");
+        fill.saw(7, 0);
+        assert_eq!(fill.line(), "", "there is no room before the engine has made it");
+        [10, LOW, 20].iter().for_each(|&taken| fill.saw(taken, LOW));
+        assert_eq!(fill.line(), "; corners of moving objects: at most 1048576 of 1048576 in a frame, full at 1 of 3 looks");
+    }
+}

@@ -470,6 +470,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             ranks::stands(Part::Chain);
+            super::object_room::look();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);

@@ -276,12 +276,31 @@ impl Pack {
             return Err(format!("compute program {hash:016x} requires DXR 1.1 (unavailable in Soft RT mode)"));
         }
         let bindings = entry.read.get_or_init(|| {
-            let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
+            let mut read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
+            if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
+                tracing::info!("PC renderer: fog program {FOG_WHOLE:016x} had swapped output targets in render.pack: mended");
+            }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
         let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
-        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+        let code = self.other(hash, stage).unwrap_or_else(|| {
+            let bbytes = &self.map.bytes()[entry.at..entry.at + entry.bindings];
+            let packed = self.code(entry);
+            if let Some(code) = super::native_overrides::lookup(hash, stage, bbytes, &packed) {
+                return Code(In::Own(code));
+            }
+            super::renewed::of(hash, stage, &packed).map_or(packed, |code| Code(In::Own(code)))
+        });
+        Ok(Program { code, bindings })
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_usual(&self, hash: u64, stage: Stage) -> Option<(&[u8], &[u8])> {
+        let entry = self.entry((hash, stage, USUAL))?;
+        let bbytes = &self.map.bytes()[entry.at..entry.at + entry.bindings];
+        let code = &self.map.bytes()[entry.at + entry.bindings..entry.at + entry.bindings + entry.code];
+        Some((bbytes, code))
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -353,6 +372,26 @@ pub(super) fn name(stage: Stage) -> &'static str {
         Stage::Compute => "compute",
         Stage::Mesh => "mesh",
     }
+}
+
+/// `ReconstructRaymarchClassifiedFull`: fixes swapped `.tuavs` entries in older packs (Tequila #91 / 25316b75, GPL-3.0-or-later).
+const FOG_WHOLE: u64 = 0xd997_8c76_c746_d809;
+const FOG_TARGETS: [u32; 9] = [17, 18, 19, 20, 21, 22, 23, 24, 25];
+const FOG_TARGETS_BEFORE: [u32; 9] = [17, 21, 22, 20, 18, 19, 24, 23, 25];
+
+/// `CAIPI_FOG_TARGETS=0` leaves an older pack as it is.
+fn fog_targets_mended() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CAIPI_FOG_TARGETS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+fn mend_fog_targets(read: &mut Bindings) -> bool {
+    let is_before = read.uavs.len() == FOG_TARGETS.len()
+        && read.uavs.iter().zip(FOG_TARGETS_BEFORE).enumerate().all(|(i, ((register, view), entry))| usize::from(*register) == i && (view.slot, view.entry) == (1, entry));
+    if is_before {
+        read.uavs.iter_mut().zip(FOG_TARGETS).for_each(|((_, view), entry)| view.entry = entry);
+    }
+    is_before
 }
 
 /// The entries of the forms we use, sorted, every one inside the file and every code a container of its length.

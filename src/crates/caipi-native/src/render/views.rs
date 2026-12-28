@@ -21,12 +21,13 @@
 //! ([`Views::born`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
@@ -66,6 +67,8 @@ const SAMPLER_SLOTS: u32 = 2048;
 pub(super) const FRAMES: u64 = 6;
 /// The same for a block of the ring. (The engine lets the card fall two frames behind at most: it has its ready tables twice.)
 const RING_FRAMES: usize = 4;
+/// Frames in which every persistent slot is looked at once ([`Views::look_through`]).
+const ROUND: u32 = 32;
 /// How long after a buffer's views the engine has said that it made the buffer.
 const ANNOUNCED: Duration = Duration::from_micros(200);
 /// The bytes of the persistent records' words at the beginning of the tables' buffer: once plain, once with the shifts of raw views.
@@ -281,13 +284,17 @@ enum Keep {
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(50);
+/// And how long for one the title writes again and again (a film's picture, its own small map of depths): the slot shows the one before, which
+/// is a frame old, and the next frame has it.
+const BRING_AGAIN: Duration = Duration::from_millis(8);
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
-/// the title writes itself. Above these the slot counts what came to it.
+/// the title writes itself, or has written [`COUNTED`] times since the slot shows it. Above these the slot counts what came to it.
 const COMING: u8 = 1;
 const WORTH: u8 = 2;
 const WRITTEN: u8 = 4;
-const CAME: u8 = 8;
+const OFTEN: u8 = 8;
+const CAME: u8 = 16;
 const COUNTED: u8 = u8::MAX / CAME + 1;
 
 /// A slot that shows a texture of the files' kind.
@@ -310,6 +317,9 @@ struct Shown {
 
 #[derive(Default)]
 pub(crate) struct Counts {
+    /// Slots with a texture that were emptied because their place borrows another's, and those found showing one they did not keep.
+    vacated: AtomicU64,
+    stale: AtomicU64,
     pub(crate) records: AtomicU64,
     buffers: AtomicU64,
     constants: AtomicU64,
@@ -383,6 +393,10 @@ pub(crate) struct Views {
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    stands_in: Box<[AtomicUsize]>,
+    /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
+    vacant: Mutex<VecDeque<(u64, u32)>>,
     told: Box<[Told]>,
     places: Places,
     shapes: Shapes,
@@ -443,6 +457,8 @@ impl Views {
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
+            vacant: Mutex::default(),
             told: (0..TITLE).map(|_| Told::default()).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
@@ -527,7 +543,28 @@ impl Views {
         RING + block as u32 * BLOCK + n
     }
 
-    /// A slot of ours that shows nothing.
+    /// A slot that shows nothing, for programs that read it as a view of this kind, or write to it.
+    fn nothing(&self, slot: u32, unordered: bool, dimension: u32) {
+        if !unordered {
+            return self.null(slot, dimension.clamp(1, 10));
+        }
+        self.says(slot, 0, 0, 0, 0);
+        let mut w = [0u32; 10];
+        (w[0], w[1]) = (28, dimension);
+        match dimension {
+            decode::BUFFER => (w[0], w[4], w[8]) = (39, 1, 1),
+            3 | 5 | 8 => w[4] = 1,
+            2 | 4 => {}
+            _ => w[1] = 4,
+        }
+        let desc = as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: a view of nothing in our own heap.
+            unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&desc), h.at(slot)) };
+        }
+    }
+
+    /// A slot of ours that shows nothing (for programs that only read it).
     pub(crate) fn null(&self, slot: u32, dimension: u32) {
         self.says(slot, 0, 0, 0, 0);
         let mut w = [0u32; 10];
@@ -566,6 +603,9 @@ impl Views {
         self.shifts.put(slot, shift);
         self.strides.put(slot, stride);
         let at = slot as usize;
+        if let Some(stands) = self.stands_in.get(at) {
+            stands.store(0, Release);
+        }
         self.va_of[at].store(va, Relaxed);
         self.short_of[at].store(short, Relaxed);
         self.shift_of[at].store((shift / 4) as u8, Release);
@@ -663,7 +703,7 @@ impl Views {
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
         let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         };
         let (format, element, raw) = match v.form {
@@ -680,12 +720,12 @@ impl Views {
         if at % element != 0 {
             self.counts.between.fetch_add(1, Relaxed);
             self.why(&format!("a view of format {} that begins {} bytes behind a texel of its window", format.0, at % element));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         }
         if !raw && self.texels[usize::from(v.unordered)] >> format.0 & 1 == 0 {
             self.why_of("a buffer in a format the card does not have for them", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
@@ -838,6 +878,9 @@ impl Views {
             }
         }
         self.says(slot, 0, 0, 0, 0);
+        if let Some(stands) = self.stands_in.get(slot as usize) {
+            stands.store(resource.as_raw() as usize, Release);
+        }
     }
 
     /// Writes the title's sampler into its slot.
@@ -909,13 +952,74 @@ impl Views {
                     // (Its own slot shows nothing any more: neither to those that borrowed that.)
                     // SAFETY: the caller's.
                     unsafe { self.give_views(place, 0, record) };
-                    self.turn(place, None);
+                    let _making = self.places.making(place);
+                    if self.of(place) != place {
+                        if self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place) {
+                            self.vacant.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), place));
+                        } else {
+                            self.turn(place, None);
+                        }
+                    }
                 }
                 return;
             }
         }
         // SAFETY: the caller's.
         unsafe { self.record(place, record) };
+    }
+
+    /// The own slots of places that have borrowed another's for [`FRAMES`] show nothing from now on, and their textures go.
+    fn vacate(&self, now: u64) {
+        let mut done = Vec::new();
+        {
+            let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
+            while vacant.front().is_some_and(|(since, _)| since + FRAMES <= now) {
+                done.extend(vacant.pop_front().map(|(_, place)| place));
+            }
+        }
+        for place in done {
+            let _making = self.places.making(place);
+            if self.of(place) != place {
+                self.turn(place, None);
+                self.null(place, 4);
+                self.counts.vacated.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Whether the slot shows a texture that it does not keep alive.
+    fn is_stale(&self, slot: u32) -> bool {
+        let stands = self.stands_in[slot as usize].load(Acquire);
+        if stands == 0 {
+            return false;
+        }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands;
+        !match shard.get(&slot) {
+            Some(Keep::Ours(t)) => is(&t.resource),
+            Some(Keep::File(t)) => is(t.resource()),
+            None => false,
+        }
+    }
+
+    /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
+    /// memory that is gone, and lose the device. It shows nothing instead, and the log hears of it.
+    fn look_through(&self, now: u64) {
+        let each = TITLE.div_ceil(ROUND);
+        let first = (now % u64::from(ROUND)) as u32 * each;
+        for slot in first..(first + each).min(TITLE) {
+            if !self.is_stale(slot) {
+                continue;
+            }
+            let _making = self.places.making(slot);
+            if self.is_stale(slot) {
+                if self.counts.stale.fetch_add(1, Relaxed) < 32 {
+                    tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep", self.of(slot));
+                }
+                self.turn(slot, None);
+                self.null(slot, 4);
+            }
+        }
     }
 
     /// The engine wrote its persistent record `place`, at `record`.
@@ -1057,7 +1161,7 @@ impl Views {
                         if resource.object != 0 {
                             self.why_of("a view of an object that is gone", || format!("slot {slot}: {:#x} as {desc:?}", resource.object));
                         }
-                        self.null(slot, 4);
+                        self.nothing(slot, unordered, desc.map_or(4, |d| d[1]));
                     }
                 }
             }
@@ -1074,7 +1178,7 @@ impl Views {
                 } else if *unordered {
                     self.turn(slot, None);
                     self.why("a texture shaders write in memory without an object");
-                    self.null(slot, 4);
+                    self.nothing(slot, true, words[1]);
                 } else if address == 0 {
                     self.turn(slot, None);
                     self.counts.empty.fetch_add(1, Relaxed);
@@ -1308,7 +1412,7 @@ impl Views {
                 if why != Why::Empty {
                     self.why(&format!("a buffer view: {why:?}, format {}", words[0]));
                 }
-                self.null(slot, decode::BUFFER);
+                self.nothing(slot, unordered, decode::BUFFER);
             }
         }
     }
@@ -1318,7 +1422,7 @@ impl Views {
         self.counts.ours.fetch_add(1, Relaxed);
         let mut tex = self.textures.fitting(object, shape);
         if tex.is_none() {
-            let nothing = || self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
+            let nothing = || self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             if !Self::of_ring(slot) {
                 let turn = self.turn(slot, None);
                 nothing();
@@ -1377,7 +1481,8 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        self.waits[slot as usize].fetch_and(!WRITTEN, Release);
+        // (What came is counted anew: another texture, as a rule.)
+        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
             no_view();
@@ -1400,7 +1505,8 @@ impl Views {
         let waits = &self.waits[slot as usize];
         let w = waits.load(Relaxed);
         let came = (w / CAME + 1) % COUNTED * CAME;
-        waits.store(came | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+        let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+        waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1446,11 +1552,12 @@ impl Views {
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
-        let first = waits.load(Acquire) / CAME;
+        let now = waits.load(Acquire);
+        let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(BRING, || there(waits.load(Acquire)));
+        let came = self.files.wait(limit, || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
@@ -1538,6 +1645,8 @@ impl Views {
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
+        self.vacate(now);
+        self.look_through(now);
         self.blocks.frame();
         {
             let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
@@ -1584,7 +1693,9 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            c.vacated.load(Relaxed),
+            c.stale.load(Relaxed),
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),

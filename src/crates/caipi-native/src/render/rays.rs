@@ -407,6 +407,8 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    /// The engine's room for the corners of moving objects.
+    pub(super) corners: super::rays_room::Fill,
 }
 
 /// What a top-level build does under `CAIPI_PC_RT_TLAS_EVERY`.
@@ -925,6 +927,36 @@ impl Rays {
         self.taken().get(&(address - self.va_base())).map(|t| (t.len, t.built))
     }
 
+    /// For diagnostics: what lies at an address where no structure's memory begins.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.va_base();
+        if let Some((from, len)) = self
+            .taken()
+            .iter()
+            .map(|(from, t)| (*from, t.len))
+            .find(|&(from, len)| (from..from + len).contains(&at))
+        {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let dealt = self
+            .dealt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(from, len)| (from..from + len).contains(&at));
+        format!(
+            "{address:#x}, {}",
+            if dealt {
+                "in a stretch of the engine's, dealt out to nobody"
+            } else {
+                "given back or never dealt out"
+            }
+        )
+    }
+
     /// Current frame number.
     pub(super) fn now_frame(&self) -> u64 {
         self.frame.load(Relaxed)
@@ -1115,7 +1147,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; skipped {} refits and {} positions, {} top updated / {} top skipped / {} top culled",
+             {} sizes asked, {} taken, {} given back, {} without memory; skipped {} refits and {} positions, {} top updated / {} top skipped / {} top culled{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1140,6 +1172,7 @@ impl Rays {
             n(&c.tlas_updated),
             n(&c.tlas_skipped),
             n(&c.tlas_culled),
+            c.corners.line(),
         )
     }
 }

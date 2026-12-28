@@ -11,7 +11,10 @@ use std::sync::atomic::AtomicUsize;
 use caipi_game::hooks::{Function, Hooks};
 
 pub(crate) mod char_graph;
+mod far_objects;
+mod finer;
 pub(crate) mod jobs;
+pub(crate) mod object_room;
 pub(crate) mod order;
 mod ranks;
 mod ring;
@@ -59,6 +62,9 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
         char_graph::set_base(base);
         textures::install(base)?;
         jobs::install(base)?;
+        object_room::install(base)?;
+        far_objects::install(base);
+        finer::install(base);
         order::install(base, hooks)?;
     }
     tracing::info!("the engine: every change is in place");

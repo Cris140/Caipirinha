@@ -2,6 +2,7 @@
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
+use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
@@ -196,7 +197,19 @@ impl Recorder {
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
-                    r.why(&why);
+                    if r.rays.at(job.to).is_none() {
+                        r.why_of(&why, || {
+                            format!(
+                                "{}: {} of {}{}",
+                                r.rays.whereabouts(job.to),
+                                if job.of.kind == TOP { "instances" } else { "geometries" },
+                                job.of.count,
+                                if job.again { ", again" } else { "" }
+                            )
+                        });
+                    } else {
+                        r.why(&why);
+                    }
                     // Rays may come to it nevertheless: then there is nothing in it.
                     if let Some((room, None)) = r.rays.at(job.to)
                         && room >= r.rays.least
@@ -252,7 +265,23 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        self.reach("a ray structure's input", address, len);
+        if address != 0
+            && (!space.backed(address, len) || space.any_copied(address, len))
+            && !space.any_shown(address, len)
+            && pieces::around(address as usize).is_none()
+        {
+            // Streamed memory whose buffer is gone: copy it instead of opening the page in place for good.
+            match space.copy_for_now(address, len) {
+                Ok(true) => {}
+                Ok(false) => self.reach("a ray structure's input", address, len),
+                Err(why) => {
+                    self.shared().why_of("a ray structure's input is gone", || why.clone());
+                    return 0;
+                }
+            }
+        } else {
+            self.reach("a ray structure's input", address, len);
+        }
         space.va(address)
     }
 

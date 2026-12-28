@@ -157,23 +157,21 @@ impl Read<'_> {
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
         let whole = self.whole();
-        // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
-        let mut cut: Option<(u32, Layout)> = None;
+        // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part. (One copy for all pieces:
+        // each needs only its own level's place, which is set just before it is laid out.)
+        let mut cut: Option<Layout> = None;
         let mut lay = |&(level, slice): &(u32, u32), &(at, r): &(u64, Rows)| -> Result<(), String> {
             let own = level - self.shift;
             let (layout, slice) = if whole {
                 (self.image, slice)
             } else {
-                if cut.as_ref().is_none_or(|(of, _)| *of != slice) {
+                let l = cut.get_or_insert_with(|| {
                     let mut l = self.image.clone();
                     (l.slices, l.slice_size, l.size) = (1, self.bytes.len() as u64, self.bytes.len() as u64);
-                    for (n, m) in l.mips.iter_mut().enumerate() {
-                        let here = pieces.contains(&(n as u32 + self.shift, slice));
-                        m.offset = if here { place(self.image, n as u32, slice).0 - self.offset } else { 0 };
-                    }
-                    cut = Some((slice, l));
-                }
-                (&cut.as_ref().expect("just made").1, 0)
+                    l
+                });
+                l.mips[own as usize].offset = place(self.image, own, slice).0 - self.offset;
+                (&*l, 0)
             };
             let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))

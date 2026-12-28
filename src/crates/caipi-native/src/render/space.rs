@@ -70,13 +70,17 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+/// 1 MiB heaps (Tequila v0.8.1 / vodka-continued, GPL-3.0-or-later) cut internal waste on 4-12 GiB cards without losing frame rate.
+const HEAP: u64 = 1 << 20;
+/// Large-page mode (`CAIPI_PC_LARGE`) deals 2 MiB blocks (`LARGE` granules), so its heaps stay 4 MiB (two large pages each).
+const LARGE_HEAP: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good.
-const SPARE: usize = 12;
+/// ... and so many heaps with nothing in them stay for good (in small-heap mode).
+#[cfg_attr(not(test), allow(dead_code))]
+const SPARE: usize = (48 << 20) / HEAP as usize;
 /// Granules of a large page.
 const LARGE: u64 = 32;
 /// Second addresses that stay for granules by themselves, when whole large pages have some.
@@ -105,6 +109,7 @@ struct Heap {
     /// Kept: its mapping is where the processor writes.
     _whole: ID3D12Resource,
     cpu: usize,
+    bytes: u64,
 }
 
 /// A heap by its number.
@@ -123,7 +128,8 @@ impl Tiles {
         Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+        let tiles = (heap.bytes / GRANULE) as usize;
+        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); tiles] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -225,12 +231,22 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+    /// Granules populated by `copy_for_now` (not owned by a real buffer) that must be re-copied on reuse.
+    copied: BTreeSet<u64>,
 }
 
 impl Backing {
     /// Granules there is memory for.
     fn room(&self) -> usize {
         self.free.len() + self.halves.len() * LARGE as usize
+    }
+
+    fn heap_size(&self) -> u64 {
+        if self.large { LARGE_HEAP } else { HEAP }
+    }
+
+    fn spare(&self) -> usize {
+        ((48 << 20) / self.heap_size()) as usize
     }
 
     /// The large page a granule's memory lies in, if that is one.
@@ -344,6 +360,7 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    copied_granules: AtomicUsize,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
@@ -387,6 +404,8 @@ pub(crate) struct Counts {
     pub(crate) instead: AtomicU64,
     /// Buffers of the card's alone that lie in the title's own memory, because something needs that in the same 64 KiB.
     pub(crate) with_others: AtomicU64,
+    /// Those of them that begin in the card's memory and end in the title's.
+    in_two: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
     /// Granules with a second address now, and constants that got none.
@@ -567,7 +586,9 @@ impl Space {
                 held: HashMap::new(),
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
+                copied: BTreeSet::new(),
             }),
+            copied_granules: AtomicUsize::new(0),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -1161,10 +1182,88 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
+        if needed && !self.backed(address, len) {
+            const TOLD: u64 = 16;
+            if self.counts.in_two.fetch_add(1, Relaxed) < TOLD {
+                tracing::warn!("space: {len} bytes at {address:#x} begin in the card's memory and end in the title's: no address of the card's has them all");
+            }
+        }
         for (g, _) in Self::touched(address, len) {
+            b.copied.remove(&g);
             *b.held.entry(g).or_default() += 1;
         }
+        self.copied_granules.store(b.copied.len(), Release);
         Ok(shown && !needed)
+    }
+
+    /// Whether any granule in `[address, address + len)` is showing the title's own memory in place.
+    pub(crate) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
+    pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
+        if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
+    }
+
+    fn hold_for_copy(&self, address: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+        let mut b = self.lock();
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(None);
+        }
+        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
+            return Ok(None);
+        }
+        self.back_locked(&mut b, address, len, false)?;
+        let end = address + len.max(1);
+        let mut writes = Vec::new();
+        for (g, _) in Self::touched(address, len) {
+            let entry = b.held.entry(g).or_default();
+            let was_free = *entry == 0;
+            *entry += 1;
+            if was_free || b.copied.contains(&g) {
+                b.copied.insert(g);
+                let lo = address.max(g * GRANULE);
+                let hi = end.min((g + 1) * GRANULE);
+                if hi > lo {
+                    writes.push((lo, hi - lo));
+                }
+            }
+        }
+        self.copied_granules.store(b.copied.len(), Release);
+        Ok(Some(writes))
+    }
+
+    /// The card gets a copy of bytes of streamed memory that no buffer is announced for (any more), for the lists of the frames until nobody reads them.
+    ///
+    /// Shown in place, the page would be opened by its address for good, so a buffer starting in the 64 KiB before it would have its end nowhere.
+    /// Returns `Ok(false)` when any touched granule is already shown in place so the caller can fall back to the in-place path.
+    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<bool, String> {
+        if self.any_shown(address, len) {
+            return Ok(false);
+        }
+        let mut there = vec![0; len as usize];
+        if !super::files::copied(address, &mut there) {
+            return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
+        }
+        let Some(writes) = self.hold_for_copy(address, len)? else {
+            return Ok(false);
+        };
+        let mut done = Ok(());
+        for (at, bytes) in writes {
+            let offset = (at - address) as usize;
+            // SAFETY: our own buffer slice within `there`, and the held granule is owned by `copy_for_now`.
+            if let Err(why) = unsafe { self.write(at, there[offset..].as_ptr(), bytes) } {
+                done = Err(why);
+                break;
+            }
+        }
+        self.let_go(address, len);
+        done.map(|()| true)
     }
 
     /// The buffer that lay there is gone.
@@ -1201,6 +1300,8 @@ impl Space {
             if !b.held.contains_key(&g)
                 && let Some(tile) = b.places.remove(&g)
             {
+                b.copied.remove(&g);
+                self.copied_granules.store(b.copied.len(), Release);
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {
@@ -1272,12 +1373,12 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let (gone, more) = {
+        let (gone, more, heap_size) = {
             let mut b = self.lock();
             loop {
                 let (gone, more) = (self.past(&mut b), b.room() < LOW);
                 if more || !gone.is_empty() {
-                    break (gone, more);
+                    break (gone, more, b.heap_size());
                 }
                 if !wait {
                     return Ok(false);
@@ -1287,7 +1388,7 @@ impl Space {
         };
         self.let_heaps_go(gone);
         if more {
-            let heap = self.another()?;
+            let heap = self.another(heap_size)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             Self::deal(&mut self.lock(), heap);
         }
@@ -1305,19 +1406,20 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
-        self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
+        let freed: u64 = gone.iter().map(|h| h.bytes).sum();
+        self.counts.heaps.fetch_sub(freed, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
 
     /// The granules of a heap are there for whoever needs some.
     fn deal(b: &mut Backing, heap: Heap) {
+        let tiles = (heap.bytes / GRANULE) as u32;
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
         match b.heaps.get_mut(n as usize) {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
-        let tiles = (HEAP / GRANULE) as u32;
-        if b.large {
+        if b.large && u64::from(tiles) >= LARGE {
             b.halves.extend((0..tiles).step_by(LARGE as usize).map(|t| (n, t)));
         } else {
             b.free.extend((0..tiles).map(|t| (n, t)));
@@ -1327,6 +1429,7 @@ impl Space {
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
+        let spare = b.spare();
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || card::is_done_with(at))
         {
@@ -1336,7 +1439,7 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1374,9 +1477,9 @@ impl Space {
     /// ([`Self::one_piece`]): behind the first one's if somebody else has that already, or before the last one's. `None`: there are none so, or it needs no
     /// more than one.
     fn row(&self, b: &Backing, address: u64, len: u64, instead: bool) -> Option<impl Iterator<Item = (u32, u32)> + use<>> {
-        const TILES: u32 = (HEAP / GRANULE) as u32;
+        let tiles = (b.heap_size() / GRANULE) as u32;
         let (first, last) = (address / GRANULE, (address + len.max(1) - 1) / GRANULE);
-        if last - first >= u64::from(TILES) || first == last {
+        if last - first >= u64::from(tiles) || first == last {
             return None;
         }
         let place = |g: u64| b.places.get(&g).copied();
@@ -1386,7 +1489,7 @@ impl Space {
             return None;
         }
         let n = (to - from + 1) as u32;
-        let free = |heap: u32, at: u32| at + n <= TILES && (at..at + n).all(|t| b.free.contains(&(heap, t)));
+        let free = |heap: u32, at: u32| at + n <= tiles && (at..at + n).all(|t| b.free.contains(&(heap, t)));
         let behind = if from != first { place(first).map(|(heap, t)| (heap, t + 1)) } else { None };
         let before = if to != last { place(last).and_then(|(heap, t)| Some((heap, t.checked_sub(n)?))) } else { None };
         // (Both ends are somebody's: only the tiles between them would do, else any do.)
@@ -1442,7 +1545,8 @@ impl Space {
     /// A heap for whoever cannot wait.
     fn heap_at_once(&self, b: &mut Backing) -> Result<(), String> {
         let hurry = std::time::Instant::now();
-        Self::deal(b, self.another()?);
+        let bytes = b.heap_size();
+        Self::deal(b, self.another(bytes)?);
         self.counts.at_once.fetch_add(1, Relaxed);
         slow::spent(On::Heaps, hurry.elapsed());
         Ok(())
@@ -1779,11 +1883,11 @@ impl Space {
     }
 
     /// One more to deal out in pieces.
-    fn another(&self) -> Result<Heap, String> {
+    fn another(&self, bytes: u64) -> Result<Heap, String> {
         let memory = card::written_in_place_later();
-        let heap = self.heap_of(HEAP, memory, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+        let heap = self.heap_of(bytes, memory, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
         if !card::is_on_card(&memory) {
-            self.counts.beside.fetch_add(HEAP, Relaxed);
+            self.counts.beside.fetch_add(bytes, Relaxed);
         }
         Ok(heap)
     }
@@ -1811,7 +1915,7 @@ impl Space {
             whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;
             let now = self.counts.heaps.fetch_add(bytes, Relaxed) + bytes;
             self.counts.heaps_most.fetch_max(now, Relaxed);
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize })
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, bytes })
         }
     }
 
@@ -2067,16 +2171,19 @@ mod tests {
     fn a_buffer_is_one_piece_for_the_processor_if_there_is_one() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
+        space.lock().large = false;
         let at = |n: u64| (5u64 << 30) + n * GRANULE;
-        let tiles = HEAP / GRANULE;
+        let heap_size = space.lock().heap_size();
+        let tiles = heap_size / GRANULE;
         let cpu = |n: u64| space.granule(at(n) / GRANULE);
         // Holes of one granule, and three granules at the end of the heap.
         (0..tiles - 3).for_each(|n| _ = space.hold(at(2 * n), 16).expect("held"));
-        (0..10).for_each(|n| space.let_go(at(4 * n + 10), 16));
+        let holes = ((tiles - 3).saturating_sub(5) / 2).min(10);
+        (0..holes).for_each(|n| space.let_go(at(4 * n + 10), 16));
         (0..=FRAMES).for_each(|_| space.frame());
-        assert_eq!((at(0), space.lock().free.len()), (5 << 30, 13));
+        assert_eq!((at(0), space.lock().free.len()), (5 << 30, holes as usize + 3));
         // Small ones go into the holes, one of four granules into another heap (three are left in the first), the next into those.
-        let heap = space.heap_of(HEAP, card::written_in_place(), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).expect("a heap");
+        let heap = space.heap_of(heap_size, card::written_in_place(), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).expect("a heap");
         Space::deal(&mut space.lock(), heap);
         assert_eq!((space.one_piece(at(1000), 100), space.one_piece(at(1000), 0)), (None, None));
         space.hold(at(1000), 16).expect("held");
