@@ -996,7 +996,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let is = |r: &ID3D12Resource| r.as_raw() as usize == stands;
         !match shard.get(&slot) {
-            Some(Keep::Ours(t)) => is(&t.resource),
+            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().flatten().any(is),
             Some(Keep::File(t)) => is(t.resource()),
             None => false,
         }

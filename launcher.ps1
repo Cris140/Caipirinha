@@ -17,7 +17,7 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.3"
+$LAUNCHER_VERSION   = "v2.3.1"
 $GITHUB_REPO        = "Cris140/Caipirinha"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"

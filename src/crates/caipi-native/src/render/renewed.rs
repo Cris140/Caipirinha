@@ -83,6 +83,7 @@ fn declared(code: &[u8]) -> Option<Vec<[u32; 6]>> {
 /// Parses a DXBC signature chunk (`ISG1`, `OSG1`, `PSG1`) into sorted semantic tuples
 /// `(name, semantic_index, system_value, component_type, register, mask)` so byte-offset differences
 /// in the string table don't cause false mismatches.
+#[cfg(test)]
 fn signature_elements(code: &[u8], tag: &[u8; 4]) -> Option<Vec<(String, u32, u32, u32, u32, u8)>> {
     let data = part(code, tag)?;
     let count = word(data, 0)? as usize;
@@ -108,12 +109,14 @@ fn signature_elements(code: &[u8], tag: &[u8; 4]) -> Option<Vec<(String, u32, u3
 }
 
 /// Returns true when `old` and `new` have identical stage I/O signatures (`ISG1`, `OSG1`, `PSG1`).
+#[cfg(test)]
 pub(super) fn same_stage_io(old: &[u8], new: &[u8]) -> bool {
     [b"ISG1", b"OSG1", b"PSG1"].iter().all(|tag| signature_elements(old, tag) == signature_elements(new, tag))
 }
 
 /// Returns true when two DXIL containers declare the exact same `PSV0` resource binding signature
 /// and `new` does not add a DXR 1.1 requirement absent from `old`.
+#[cfg(test)]
 pub(super) fn same_interface(old: &[u8], new: &[u8]) -> bool {
     let Some(there) = declared(old) else { return false };
     declared(new).as_ref() == Some(&there) && (traces(old) || !traces(new))

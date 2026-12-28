@@ -286,10 +286,10 @@ impl Pack {
         let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
         let code = self.other(hash, stage).unwrap_or_else(|| {
             let bbytes = &self.map.bytes()[entry.at..entry.at + entry.bindings];
-            let packed = self.code(entry);
-            if let Some(code) = super::native_overrides::lookup(hash, stage, bbytes, &packed) {
+            if let Some(code) = super::native_overrides::lookup(hash, stage, bbytes) {
                 return Code(In::Own(code));
             }
+            let packed = self.code(entry);
             super::renewed::of(hash, stage, &packed).map_or(packed, |code| Code(In::Own(code)))
         });
         Ok(Program { code, bindings })

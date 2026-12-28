@@ -162,9 +162,10 @@ pub(super) fn enabled() -> bool {
     })
 }
 
-/// Returns a verified embedded DXIL override for `(hash, stage)` when enabled and its interface matches
-/// `render.pack`'s entry (exact `VSH5` bindings digest, or identical `PSV0` resource signature and `ISG1`/`OSG1`/`PSG1` stage I/O).
-pub(super) fn lookup(hash: u64, stage: Stage, bindings_bytes: &[u8], packed: &[u8]) -> Option<&'static [u8]> {
+/// Returns a verified embedded DXIL override for `(hash, stage)` ONLY when enabled and its
+/// serialized `VSH5` bindings digest matches `expected_binds` exactly (never falling back to
+/// `PSV0`-only matching, since `PSV0` does not verify `b0, space0` root-constant word layouts).
+pub(super) fn lookup(hash: u64, stage: Stage, bindings_bytes: &[u8]) -> Option<&'static [u8]> {
     if !enabled() {
         return None;
     }
@@ -175,9 +176,7 @@ pub(super) fn lookup(hash: u64, stage: Stage, bindings_bytes: &[u8], packed: &[u
         return None;
     }
     let digest = blake3::hash(bindings_bytes).to_hex();
-    let matches = shader.expected_binds == &digest[..16]
-        || (super::renewed::same_interface(packed, shader.dxil) && super::renewed::same_stage_io(packed, shader.dxil));
-    matches.then_some(shader.dxil)
+    (shader.expected_binds == &digest[..16]).then_some(shader.dxil)
 }
 
 #[cfg(test)]
