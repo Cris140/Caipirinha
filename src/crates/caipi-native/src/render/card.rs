@@ -158,6 +158,11 @@ pub(super) fn is_on_card(memory: &D3D12_HEAP_PROPERTIES) -> bool {
     memory.MemoryPoolPreference != D3D12_MEMORY_POOL_L0
 }
 
+/// Ensures writes go to ordinary L0 write-back memory when the card does not support GPU upload heaps (ReBAR off / Turing).
+pub(super) fn force_beside() {
+    ALL_BESIDE.store(true, Relaxed);
+}
+
 /// How the switch and the card's word go together: whether all of it is beside the card, and whether some may come to be.
 fn beside(says: Option<&str>, in_place: bool, memory: u64) -> (bool, bool) {
     let says = says.map(str::trim);

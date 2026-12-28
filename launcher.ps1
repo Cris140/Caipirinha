@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$DirectPlay
 )
 
@@ -17,7 +17,7 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.2"
+$LAUNCHER_VERSION   = "v2.2.1"
 $GITHUB_REPO        = "Cris140/Caipirinha"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"
@@ -381,9 +381,10 @@ function Get-NativeObstacle($cfg, $gpu) {
     if (-not ($gpu.IsRtx -or $isGtx16)) { return 'ele precisa de uma NVIDIA RTX (20, 30, 40 ou 50) ou GTX 16 (1650/1660)' }
     $minVram = if ($isGtx16) { 3.5 } else { 4.5 }
     if ($gpu.VramGB -gt 0 -and $gpu.VramGB -le $minVram) { return "a placa tem so $($gpu.VramGB) GB de VRAM" }
-    # O proprio jogo avisou, com este driver, que a placa nao serve (Update-NativeRefusal).
+    # O proprio jogo avisou, nesta versao e com este driver, que a placa nao serve (Update-NativeRefusal).
     $no = [string]$cfg.NativeRefused
-    if ($no -and $no.StartsWith("$($gpu.DriverVersion)|")) { return $no.Substring($no.IndexOf('|') + 1) }
+    $prefix = "$LAUNCHER_VERSION|$($gpu.DriverVersion)|"
+    if ($no -and $no.StartsWith($prefix)) { return $no.Substring($prefix.Length) }
     return ''
 }
 
@@ -464,7 +465,7 @@ function Update-NativeRefusal($cfg, $gpu, [string]$Log) {
         if ([string]$cfg.NativeRefusedLog -eq $at) { return $false }
         $m = Select-String -LiteralPath $Log -Pattern '^native\s+not possible here: (.+)$' -Encoding UTF8 | Select-Object -First 1
         if (-not $m) { return $false }
-        $new = "$($gpu.DriverVersion)|$($m.Matches[0].Groups[1].Value.Trim())"
+        $new = "$LAUNCHER_VERSION|$($gpu.DriverVersion)|$($m.Matches[0].Groups[1].Value.Trim())"
         $cfg.NativeRefused = $new
         $cfg.NativeRefusedLog = $at
         Save-Config $cfg

@@ -539,10 +539,11 @@ impl Space {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Space, String> {
         let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
         // SAFETY: a plain query into our own structure.
-        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) }
-            .map_err(err("options 16"))?;
-        if !o16.GPUUploadHeapSupported.as_bool() {
-            return Err("the processor cannot write this card's memory in place (resizable BAR is off)".into());
+        let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) }.is_ok();
+        if !ok || !o16.GPUUploadHeapSupported.as_bool() {
+            // Fall back cleanly to ordinary L0 write-back memory (`card::BESIDE`) on GPUs without
+            // Resizable BAR / GPU upload heaps (e.g. GTX 16xx, RTX 20xx, Windows 10).
+            card::force_beside();
         }
         let second = second();
         Ok(Space {
@@ -1759,7 +1760,7 @@ impl Space {
         if own == 0 {
             return Ok(vec![(card, self.heap(card)?)]);
         }
-        if card != 0 {
+        if card != 0 && card::is_on_card(&card::written_in_place()) {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
             let mut others = Vec::new();
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
