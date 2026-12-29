@@ -111,15 +111,23 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static NEAR_BUDGET: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let local = memory_used();
+    IS_SHORT.store(local.is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    NEAR_BUDGET.store(local.is_some_and(|[used, room]| room.saturating_sub(used) < 2 * SHORT), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
+}
+
+/// True when remaining dedicated VRAM headroom is within `2 * SHORT` (PengVIn adaptive RT memory).
+pub(super) fn near_budget() -> bool {
+    NEAR_BUDGET.load(Relaxed)
 }
 
 /// Memory of the card's that the processor writes in place.

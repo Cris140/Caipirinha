@@ -260,26 +260,75 @@ fn put(list: List, memory: u8, textures: &[D3D12_TEXTURE_BARRIER], narrow: bool,
     true
 }
 
+/// Pass 33A (`CAIPI_SCOPED_GLOBAL`, default on; `0`/`off`/`false`/`no` opts out): replace
+/// `(SYNC_ALL, ACCESS_COMMON)` SyncAfter/AccessAfter on scoped shader/copy barriers with
+/// shading + copy + clear UAV + RTAS + indirect (+ index/vertex on direct queues) to avoid full ROP drains.
+pub(super) fn scoped_global() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("CAIPI_SCOPED_GLOBAL").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// One of the two is there.
 fn put_in(list: &ID3D12GraphicsCommandList7, memory: u8, textures: &[D3D12_TEXTURE_BARRIER], _narrow: bool, compute: bool) {
-    let after = |before, wrote| D3D12_GLOBAL_BARRIER {
+    let scoped = scoped_global();
+    let (sync_after_work, access_after_work) = if scoped {
+        let shading = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 } else { D3D12_BARRIER_SYNC_ALL_SHADING.0 };
+        let sync_ia = if compute { 0 } else { D3D12_BARRIER_SYNC_INDEX_INPUT.0 };
+        let access_ia = if compute { 0 } else { D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 };
+        (
+            D3D12_BARRIER_SYNC(
+                shading
+                    | sync_ia
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+            ),
+            D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | access_ia
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+            ),
+        )
+    } else {
+        (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+    };
+    let after_all = |before, wrote| D3D12_GLOBAL_BARRIER {
         SyncBefore: before,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
         AccessBefore: wrote,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
+    let after_work = |before, wrote| D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
+        SyncAfter: sync_after_work,
+        AccessBefore: wrote,
+        AccessAfter: access_after_work,
+    };
     let (all, n) = if memory & done::ANYTHING != 0 {
-        ([after(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON); 2], 1)
+        ([after_all(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON); 2], 1)
     } else {
         // (What only read is waited for too: that is the first half. The second says whose caches matter. Targets and depth change their layouts.)
         let draws = if !compute && memory & done::DRAWS != 0 { D3D12_BARRIER_SYNC_DRAW.0 } else { 0 };
         let dispatches = if memory & done::DISPATCHES != 0 { D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 } else { 0 };
-        let shaders = after(D3D12_BARRIER_SYNC(draws | dispatches), D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-        let copies = after(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+        let shaders = after_work(D3D12_BARRIER_SYNC(draws | dispatches), D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        let copies = after_work(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
         match (draws | dispatches != 0, memory & done::COPIES != 0) {
             (true, both) => ([shaders, copies], 1 + u32::from(both)),
             (false, true) => ([copies; 2], 1),
-            (false, false) => ([after(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS); 2], 0),
+            (false, false) => ([after_all(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS); 2], 0),
         }
     };
     let has_global = memory != 0 && n != 0;
@@ -407,19 +456,18 @@ impl Tracker {
         range: Range,
         to: impl Fn(usize) -> Layout,
     ) -> bool {
-        let [mips, slices, _] = shape(tex);
-        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
-        let twins = tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
-        let has_twins = twins[0] != 0;
-        let of = [mips, slices];
-        let mut each = range.each(mips, slices);
-        let Some(first) = each.next() else { return false };
-        *wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
-        let (from, target) = (now[first], to(first));
-        let alike = each.all(|i| now[i] == from && to(i) == target);
-        let whole = range == Range::whole(tex);
-        if alike {
+        let [mips, slices, planes] = shape(tex);
+        // Fast path for single-subresource ranges (common RT/depth case): avoids 3 iterator passes and COM raw pointer reads on no-ops.
+        if range.mips[1] == 1 && range.slices[1] == 1 && range.planes[1] == 1 {
+            let i = (range.mips[0] + mips * (range.slices[0] + slices * range.planes[0])) as usize;
+            let target = to(i);
+            *wrote |= target != Layout::Home;
+            let from = now[i];
             if from != target {
+                let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+                let twins = tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+                let has_twins = twins[0] != 0;
+                let whole = mips == 1 && slices == 1 && planes == 1 && range.mips[0] == 0 && range.slices[0] == 0 && range.planes[0] == 0;
                 let skip_copy_in = has_twins && whole && from != Layout::Written && target == Layout::Written && *twin_alike && twin_alike_on();
                 if has_twins {
                     if from == Layout::Written && target == Layout::Home && whole {
@@ -428,12 +476,49 @@ impl Tracker {
                         *twin_alike = false;
                     }
                 }
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range), skip_copy_in });
+                *memory |= pending.push(Change { resource, twins, of: [mips, slices], from, to: target, range: (!whole).then_some(range), skip_copy_in });
+                now[i] = target;
+                return from == Layout::Written && target == Layout::Home;
+            }
+            return false;
+        }
+        let mut each = range.each(mips, slices);
+        let Some(first) = each.next() else { return false };
+        let (from, target) = (now[first], to(first));
+        let mut any_wrote = target != Layout::Home;
+        let mut alike = true;
+        for i in each {
+            let t = to(i);
+            any_wrote |= t != Layout::Home;
+            if now[i] != from || t != target {
+                alike = false;
+            }
+        }
+        *wrote |= any_wrote;
+        let whole = range == Range::whole(tex);
+        if alike {
+            if from != target {
+                let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+                let twins = tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+                let has_twins = twins[0] != 0;
+                let skip_copy_in = has_twins && whole && from != Layout::Written && target == Layout::Written && *twin_alike && twin_alike_on();
+                if has_twins {
+                    if from == Layout::Written && target == Layout::Home && whole {
+                        *twin_alike = true;
+                    } else if matches!(target, Layout::Depth | Layout::Written) {
+                        *twin_alike = false;
+                    }
+                }
+                *memory |= pending.push(Change { resource, twins, of: [mips, slices], from, to: target, range: (!whole).then_some(range), skip_copy_in });
                 range.each(mips, slices).for_each(|i| now[i] = target);
                 return from == Layout::Written && target == Layout::Home;
             }
             return false;
         }
+        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+        let twins = tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        let has_twins = twins[0] != 0;
+        let of = [mips, slices];
         let mut all_from_written = true;
         if has_twins {
             *twin_alike = false;
@@ -487,6 +572,12 @@ impl Tracker {
     pub(crate) fn memory_for(&mut self, why: u8) {
         self.memory = true;
         self.why |= why;
+    }
+
+    /// Pass 28D: true when `self.bound` is already in its target layouts and untouched since the last `bind()`.
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)

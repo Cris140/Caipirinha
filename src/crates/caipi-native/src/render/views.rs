@@ -21,7 +21,7 @@
 //! ([`Views::born`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::apart::Apart;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, Seen, Shows};
@@ -320,11 +321,11 @@ pub(crate) struct Counts {
     /// Slots with a texture that were emptied because their place borrows another's, and those found showing one they did not keep.
     vacated: AtomicU64,
     stale: AtomicU64,
-    pub(crate) records: AtomicU64,
-    buffers: AtomicU64,
-    constants: AtomicU64,
-    ours: AtomicU64,
-    files: AtomicU64,
+    pub(crate) records: Apart,
+    buffers: Apart,
+    constants: Apart,
+    ours: Apart,
+    files: Apart,
     files_shown: AtomicU64,
     /// Views of textures of the files that have no memory yet. (The engine writes them anew when they do.)
     empty: AtomicU64,
@@ -333,24 +334,24 @@ pub(crate) struct Counts {
     without: AtomicU64,
     bringing: AtomicU64,
     bringing_most: AtomicU64,
-    samplers: AtomicU64,
+    samplers: Apart,
     /// Records past the title's slots, and the highest number seen.
     beyond: AtomicU64,
     highest: AtomicU64,
     /// Typed views that begin between two texels of the buffer they lie in.
     between: AtomicU64,
     /// Views of one draw, and those of memory nobody had said a buffer lies in.
-    transient: AtomicU64,
+    transient: Apart,
     loose: AtomicU64,
     /// Views written again because their buffer got other memory ([`Views::moved`]).
     moved: AtomicU64,
     /// Constants without a short address: programs that take them for raw bytes read nothing.
     long: AtomicU64,
     /// Constants that begin between two multiples of 256 bytes.
-    off: AtomicU64,
+    off: Apart,
     /// Places of ready tables the engine wrote, and those of them that hold a copy of another place's record.
-    entries: AtomicU64,
-    same: AtomicU64,
+    entries: Apart,
+    same: Apart,
     /// Places that borrowed a view and got their own because the other place was written anew.
     given: AtomicU64,
     /// Textures of ours nobody held any more but a place that was given back, and their bytes.
@@ -409,6 +410,9 @@ pub(crate) struct Views {
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
+    /// Cache-line-isolated count of persistent slots with `WORTH` currently set in `waits`.
+    /// Invariant: incremented BEFORE setting `WORTH`, decremented AFTER clearing `WORTH`.
+    worth_coming: WorthComing,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -433,6 +437,9 @@ pub(crate) struct Views {
 }
 
 const SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct WorthComing(AtomicU32);
 
 impl Views {
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
@@ -467,6 +474,7 @@ impl Views {
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            worth_coming: WorthComing(AtomicU32::new(0)),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -900,7 +908,9 @@ impl Views {
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         if let Some(w) = self.waits.get(slot as usize) {
-            w.store(0, Release);
+            if w.swap(0, AcqRel) & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
         }
         let before = match keep {
             Some(k) => shard.insert(slot, k),
@@ -1503,10 +1513,37 @@ impl Views {
     /// Something came to the slot: whether it waits for more.
     fn waits_for(&self, slot: u32, coming: bool) {
         let waits = &self.waits[slot as usize];
-        let w = waits.load(Relaxed);
-        let came = (w / CAME + 1) % COUNTED * CAME;
-        let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
-        waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+        if coming {
+            // Increment before setting `WORTH` so `is_coming()` never observes a false zero.
+            self.worth_coming.0.fetch_add(1, Release);
+            let mut w = waits.load(Acquire);
+            let prev = loop {
+                let came = (w / CAME + 1) % COUNTED * CAME;
+                let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+                let next = came | often | COMING | WORTH | (w & WRITTEN);
+                match waits.compare_exchange_weak(w, next, AcqRel, Acquire) {
+                    Ok(prev) => break prev,
+                    Err(cur) => w = cur,
+                }
+            };
+            if prev & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
+        } else {
+            let mut w = waits.load(Acquire);
+            let prev = loop {
+                let came = (w / CAME + 1) % COUNTED * CAME;
+                let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+                let next = came | often;
+                match waits.compare_exchange_weak(w, next, AcqRel, Acquire) {
+                    Ok(prev) => break prev,
+                    Err(cur) => w = cur,
+                }
+            };
+            if prev & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
+        }
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1541,8 +1578,12 @@ impl Views {
     }
 
     /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
+    /// Fast-skips the 606 KiB `waits` array when zero slots have `WORTH` set (99.9%+ of steady-state frames).
     #[inline]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
+        if self.worth_coming.0.load(Acquire) == 0 {
+            return false;
+        }
         self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0)
     }
 
@@ -1565,7 +1606,10 @@ impl Views {
         c.bringing_most.fetch_max(took, Relaxed);
         slow::spent(On::Textures, began.elapsed());
         if !came {
-            let w = waits.fetch_and(!WORTH, Release);
+            let w = waits.fetch_and(!WORTH, AcqRel);
+            if w & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
             if n < 12 {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
@@ -1767,7 +1811,10 @@ impl Shows for Views {
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
         let _making = self.places.making(slot);
         if self.there(slot, turn) && now() {
-            self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
+            self.worth_coming.0.fetch_add(1, Release);
+            if self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, AcqRel) & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
         }
     }
 }

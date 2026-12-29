@@ -34,26 +34,45 @@ const PAGE: usize = 4096;
 const BLOCK: usize = 64 << 10;
 /// From this many bytes on the time of a copy is taken.
 const LARGE: usize = 64 << 10;
-/// One stretch in [`Cached::sent`]; the bytes lie below.
-const ONE: u64 = 1 << 40;
+
+/// Cache-line-padded per-block counters prevent 16-way false sharing when concurrent
+/// worker threads bump adjacent 64 KiB blocks.
+#[repr(align(64))]
+struct AlignedAtomicU32(AtomicU32);
+
+/// Exclusive per-thread accounting slots (64 threads) eliminate `LOCK XADD` from
+/// `Cached::said()` on the hot small-writeback path; `line()` computes deltas under `sent_prev`.
+const SENT_SHARDS: usize = 64;
+
+static NEXT_SENT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(align(64))]
+struct AlignedSent {
+    stretches: AtomicU64,
+    bytes: AtomicU64,
+}
+
+thread_local! {
+    static SENT_SLOT: usize = NEXT_SENT_SLOT.fetch_add(1, Relaxed);
+}
 
 pub(crate) struct Cached {
     /// Where the processor has it, and where it finds the card's copy.
     own: usize,
     card: usize,
     len: usize,
-    /// Since the last line: how many stretches ([`ONE`] each) and bytes, in one word, for threads say so thousands of times a frame. (All of the engine's
-    /// workers do: one count for all of them cost 1.5 ms of processor time a frame, for its line went from one to the next, and what lies above with it.)
-    sent: Box<[Alone<AtomicU64>; COUNTS]>,
+    /// Exclusive single-writer slots for the first `SENT_SHARDS` threads (plain MOV, zero `LOCK XADD`).
+    sent: Box<[AlignedSent]>,
+    /// Atomic fallback if more than `SENT_SHARDS` threads ever call `written_back`.
+    sent_overflow: AlignedSent,
+    /// Previous snapshots read only by `line()` once per 300 frames.
+    sent_prev: Mutex<[(u64, u64); SENT_SHARDS]>,
     large: Box<Alone<Large>>,
-    /// Of each block how often somebody was done with a piece of it.
-    pieces: Box<[AtomicU32]>,
+    /// Of each block how often somebody was done with a piece of it (cache-line-padded).
+    pieces: Box<[AlignedAtomicU32]>,
     /// With `CAIPI_PC_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
-
-/// Threads that count at the same time, as a rule each in one of its own.
-const COUNTS: usize = 32;
 
 /// On a line of its own.
 #[repr(align(128))]
@@ -66,15 +85,6 @@ struct Large {
     bytes: AtomicU64,
     ns: AtomicU64,
     again: AtomicU64,
-}
-
-/// The number of the calling thread's count.
-fn mine() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static MINE: usize = NEXT.fetch_add(1, Relaxed) % COUNTS;
-    }
-    MINE.with(|n| *n)
 }
 
 /// What the engine said, to find what it did not.
@@ -111,8 +121,20 @@ impl Cached {
     /// Both are `len` bytes of nought, mapped for as long as this lives, and lie alike within a [`LINE`].
     pub(crate) unsafe fn new(own: usize, card: usize, len: usize) -> Cached {
         debug_assert_eq!(own % LINE, card % LINE);
-        let pieces = (0..len.div_ceil(BLOCK)).map(|_| AtomicU32::new(0)).collect();
-        Cached { own, card, len, sent: Box::default(), large: Box::default(), pieces, watch: checked().then(|| Watch::new(len)) }
+        let none = || AtomicU64::new(0);
+        let pieces = (0..len.div_ceil(BLOCK)).map(|_| AlignedAtomicU32(AtomicU32::new(0))).collect();
+        let sent = (0..SENT_SHARDS).map(|_| AlignedSent { stretches: none(), bytes: none() }).collect();
+        Cached {
+            own,
+            card,
+            len,
+            sent,
+            sent_overflow: AlignedSent { stretches: none(), bytes: none() },
+            sent_prev: Mutex::new([(0, 0); SENT_SHARDS]),
+            large: Box::default(),
+            pieces,
+            watch: checked().then(|| Watch::new(len)),
+        }
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -123,7 +145,15 @@ impl Cached {
         let Some((off, n)) = self.inside(at, bytes) else { return false };
         let began = (n >= LARGE).then(Instant::now);
         // (First: who is copying the block sees it, or is over before this begins.)
-        self.pieces[off / BLOCK..=(off + n - 1) / BLOCK].iter().for_each(|p| _ = p.fetch_add(1, SeqCst));
+        let b0 = off / BLOCK;
+        let b1 = (off + n - 1) / BLOCK;
+        if b0 == b1 {
+            self.pieces[b0].0.fetch_add(1, SeqCst);
+        } else {
+            for p in &self.pieces[b0..=b1] {
+                p.0.fetch_add(1, SeqCst);
+            }
+        }
         // SAFETY: inside; the rest is the caller's.
         unsafe { self.copy(off, n) };
         self.said(n, began);
@@ -146,7 +176,7 @@ impl Cached {
         let began = Instant::now();
         let mut from = off;
         while from < off + n {
-            let (block, to) = (&self.pieces[from / BLOCK], ((from / BLOCK + 1) * BLOCK).min(off + n));
+            let (block, to) = (&self.pieces[from / BLOCK].0, ((from / BLOCK + 1) * BLOCK).min(off + n));
             // (An end, should somebody never stop: then he is the last one to copy.)
             for _ in 0..1000 {
                 let before = block.load(Acquire);
@@ -183,7 +213,16 @@ impl Cached {
     }
 
     fn said(&self, n: usize, began: Option<Instant>) {
-        self.sent[mine()].0.fetch_add(ONE + n as u64, Relaxed);
+        let slot = SENT_SLOT.with(|&s| s);
+        if slot < SENT_SHARDS {
+            // Single-writer slot per thread: plain load/store avoids `LOCK XADD` on 5k-10k small writebacks/fr.
+            let s = &self.sent[slot];
+            s.stretches.store(s.stretches.load(Relaxed).wrapping_add(1), Relaxed);
+            s.bytes.store(s.bytes.load(Relaxed).wrapping_add(n as u64), Relaxed);
+        } else {
+            self.sent_overflow.stretches.fetch_add(1, Relaxed);
+            self.sent_overflow.bytes.fetch_add(n as u64, Relaxed);
+        }
         if let Some(began) = began {
             self.large.0.bytes.fetch_add(n as u64, Relaxed);
             self.large.0.ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -276,25 +315,47 @@ impl Cached {
 
     /// For the log.
     pub(crate) fn line(&self) -> String {
-        let sent: u64 = self.sent.iter().map(|c| c.0.swap(0, Relaxed)).sum();
+        let mut sent_stretches = 0u64;
+        let mut sent_bytes = 0u64;
+        {
+            let mut prev = self.sent_prev.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, slot) in self.sent.iter().enumerate() {
+                let cur_s = slot.stretches.load(Relaxed);
+                let cur_b = slot.bytes.load(Relaxed);
+                sent_stretches = sent_stretches.wrapping_add(cur_s.wrapping_sub(prev[i].0));
+                sent_bytes = sent_bytes.wrapping_add(cur_b.wrapping_sub(prev[i].1));
+                prev[i] = (cur_s, cur_b);
+            }
+        }
+        sent_stretches = sent_stretches.wrapping_add(self.sent_overflow.stretches.swap(0, Relaxed));
+        sent_bytes = sent_bytes.wrapping_add(self.sent_overflow.bytes.swap(0, Relaxed));
         let Large { bytes, ns, again } = &self.large.0;
         let [large, ns, again] = [bytes, ns, again].map(|c| c.swap(0, Relaxed));
         format!(
-            "{} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
+            "{sent_stretches} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
              again because somebody was at work there",
-            sent / ONE,
-            (sent % ONE) >> 20,
+            sent_bytes >> 20,
             large >> 20,
             ns as f64 / 1e6
         )
     }
 }
 
-/// Copies into memory of the card's that the processor writes: whole lines past the caches, as that memory takes them best.
+/// Copies into memory of the card's that the processor writes: inline AVX2 for tiny `<256 B`
+/// writebacks (avoiding out-of-line CRT `memcpy` overhead), and whole non-temporal lines past
+/// the caches for larger stretches.
 ///
 /// # Safety
 /// Both are `bytes` long, do not overlap, and lie alike within a [`LINE`].
 unsafe fn send(from: *const u8, to: *mut u8, bytes: usize) {
+    if bytes < 256 {
+        // SAFETY: the caller's; non-overlapping and `bytes` long (AVX2 baseline required by the game).
+        unsafe {
+            copy_small_avx2(from, to, bytes);
+            std::arch::x86_64::_mm_sfence();
+        }
+        return;
+    }
     let head = (from as usize).wrapping_neg() % LINE;
     let head = head.min(bytes);
     let lines = (bytes - head) / LINE * LINE;
@@ -304,6 +365,52 @@ unsafe fn send(from: *const u8, to: *mut u8, bytes: usize) {
         lines_of(from.add(head), to.add(head), lines);
         std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), bytes - head - lines);
         std::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// # Safety
+/// `from` and `to` are non-overlapping, valid for `bytes` (< 256) bytes, on an AVX2 CPU.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn copy_small_avx2(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: all loads/stores stay strictly inside `[0..bytes]`.
+    unsafe {
+        if bytes >= 32 {
+            let mut at = 0usize;
+            while at + 32 <= bytes {
+                let v = _mm256_loadu_si256(from.add(at).cast());
+                _mm256_storeu_si256(to.add(at).cast(), v);
+                at += 32;
+            }
+            if at < bytes {
+                let tail = bytes - 32;
+                let v = _mm256_loadu_si256(from.add(tail).cast());
+                _mm256_storeu_si256(to.add(tail).cast(), v);
+            }
+        } else if bytes >= 16 {
+            let a = _mm_loadu_si128(from.cast());
+            let b = _mm_loadu_si128(from.add(bytes - 16).cast());
+            _mm_storeu_si128(to.cast(), a);
+            _mm_storeu_si128(to.add(bytes - 16).cast(), b);
+        } else if bytes >= 8 {
+            let a = from.cast::<u64>().read_unaligned();
+            let b = from.add(bytes - 8).cast::<u64>().read_unaligned();
+            to.cast::<u64>().write_unaligned(a);
+            to.add(bytes - 8).cast::<u64>().write_unaligned(b);
+        } else if bytes >= 4 {
+            let a = from.cast::<u32>().read_unaligned();
+            let b = from.add(bytes - 4).cast::<u32>().read_unaligned();
+            to.cast::<u32>().write_unaligned(a);
+            to.add(bytes - 4).cast::<u32>().write_unaligned(b);
+        } else if bytes >= 2 {
+            let a = from.cast::<u16>().read_unaligned();
+            let b = from.add(bytes - 2).cast::<u16>().read_unaligned();
+            to.cast::<u16>().write_unaligned(a);
+            to.add(bytes - 2).cast::<u16>().write_unaligned(b);
+        } else if bytes == 1 {
+            to.write(from.read());
+        }
     }
 }
 

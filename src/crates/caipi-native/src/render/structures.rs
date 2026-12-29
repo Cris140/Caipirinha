@@ -4,20 +4,12 @@ use super::super::records;
 use super::*;
 use crate::system::pieces;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
-const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
 
-/// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
-/// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
-pub(super) struct Bench {
-    buffer: ID3D12Resource,
-    va: u64,
-    bytes: u64,
-    used: u64,
-}
+const ROW_BYTES: u64 = 32;
+const MAX_ROWS: usize = (PIECE / ROW_BYTES) as usize;
 
 /// A structure the engine wants built.
 struct Job {
@@ -39,6 +31,26 @@ struct Run {
     /// The second thing it writes, if it does.
     beside: u64,
     groups: u32,
+    /// Common input and output resource bases, only for table-addressable geometry decodes.
+    binding: Option<[u64; 2]>,
+}
+
+/// A row is selected by `SV_DispatchThreadID.y`. Per-row counts guard excess X threads.
+/// Stop at the very first incompatible run; never reorder or look outside this batch.
+fn decode_span(runs: &[Run]) -> (usize, u32) {
+    let first = &runs[0];
+    let mut width = first.groups;
+    let mut rows = 1;
+    if first.binding.is_some() && matches!(first.step, Step::Triangles | Step::Corners) {
+        for next in runs.iter().take(MAX_ROWS).skip(1) {
+            if next.step != first.step || next.binding != first.binding {
+                break;
+            }
+            rows += 1;
+            width = width.max(next.groups);
+        }
+    }
+    (rows, width)
 }
 
 /// Builds that can run beside each other, and what has to run before them.
@@ -48,6 +60,26 @@ struct Batch {
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
+    decode: Option<rays::DecodeBatch>,
+}
+
+impl Batch {
+    fn decode(&mut self, r: &Renderer, mut run: Run, source: u64, output: u64, bytes: u64, again: bool) {
+        if (r.rays.batched.is_some() || r.rays.decode_diag.is_some())
+            && let Some((_, offset)) = r.space.place(r.space.title_address(source))
+        {
+            // Preserve the original 16-byte-aligned root and its relative bounds.
+            // ByteAddressBuffer offsets are 32-bit even on a 64-bit GPU.
+            let start = offset & !15;
+            if start + u64::from(run.words[2]) <= 1 << 32 && run.to - output + bytes <= 1 << 32 {
+                run.binding = Some([run.from[0] - start, output]);
+            }
+        }
+        if r.rays.decode_diag.is_some() {
+            self.decode.get_or_insert_default().record(run.step, run.binding, run.words[0], run.groups, bytes, again);
+        }
+        self.unpacking.push(run);
+    }
 }
 
 struct Build {
@@ -194,6 +226,12 @@ impl Recorder {
             self.flush_batch();
             self.barriers();
             let r = self.shared();
+            // Check out once per build call, never per geometry. A checked-out
+            // bench is invisible to the frame sweep, even during a batch flush.
+            if r.rays.adaptive {
+                let slot = self.parked.get_or_insert_with(|| r.rays.bench_slot());
+                self.bench = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
@@ -220,6 +258,9 @@ impl Recorder {
                 }
             }
             self.finish(&mut batch);
+            if let Some(slot) = &self.parked {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = self.bench.take();
+            }
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
                     let mut instances = vec![0u8; 64 * job.of.count as usize];
@@ -383,14 +424,30 @@ impl Recorder {
             unsafe { self.look_at(job) };
         }
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), count: job.of.count };
+        let (indices, reuse) = all.indices_for(job.to, is, again, &geometries);
+        let needs = notes
+            + 512
+            + descriptions
+            + geometries
+                .iter()
+                .map(|g| {
+                    let [numbers, corners] = g.unpacked();
+                    (if indices.is_some() { 0 } else { numbers }) + corners
+                })
+                .sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), count: job.of.count };
-        let (place, reused) = all.built_reused(job.to, is, kept, top);
+        let (place, reused) = all.built_reused(job.to, is, kept, top, indices.clone());
+        let bench_va = self.bench.as_ref().expect("a bench").va;
+        let index_base = indices.as_ref().map_or(bench_va, |s| s.base());
+        let mut retained = indices.as_ref().map(|s| s.va);
+        if let Some(slices) = indices {
+            self.open.as_mut().expect("a list is open").held.push(slices);
+        }
         let skip_pos = !top && again && reused && frame >= 60 && rays::skip_refit_pos();
         if skip_pos && place != NOWHERE {
             all.counts.skipped_positions.fetch_add(1, Relaxed);
@@ -400,11 +457,33 @@ impl Recorder {
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
-                let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                let to = match &mut retained {
+                    Some(next) => {
+                        let va = *next;
+                        *next += numbers;
+                        va
+                    }
+                    None => self.bench(numbers),
+                };
+                if reuse {
+                    if all.decode_diag.is_some() {
+                        batch.decode.get_or_insert_default().skipped();
+                    }
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = self.end_of(g.numbers_at(), at);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    let run = Run {
+                        step: Step::Triangles,
+                        words,
+                        from: [from; 2],
+                        to,
+                        beside: 0,
+                        groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD),
+                        binding: None,
+                    };
+                    batch.decode(r, run, g.numbers_at(), index_base, numbers, again);
+                }
                 numbers_at = to;
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
@@ -414,7 +493,16 @@ impl Recorder {
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
+                let run = Run {
+                    step: Step::Corners,
+                    words,
+                    from: [from; 2],
+                    to,
+                    beside: 0,
+                    groups: g.counts().1.div_ceil(THREADS),
+                    binding: None,
+                };
+                batch.decode(r, run, g.corners_at() - SMALL_HEAD, bench_va, corners, again);
                 corners_at = to;
             }
             // (Rows of four floats, in the record itself.)
@@ -441,7 +529,7 @@ impl Recorder {
                 words.extend([g.number_bytes(), numbers_from, place, triangles]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.saturating_mul(3).div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.saturating_mul(3).div_ceil(THREADS).max(1), binding: None });
             }
             first += g.triangles();
         }
@@ -478,7 +566,7 @@ impl Recorder {
             ];
             let beside = self.bench(descriptions);
             build.instances = beside;
-            batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
+            batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS), binding: None });
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
@@ -543,21 +631,38 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
-            let buffer = rays::own_buffer(&r.device, bytes)?;
-            // SAFETY: a plain query.
-            let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
+            let bench = rays::Bench::new(&r.device, bytes, r.rays.now_frame())?;
+            if let Some(old) = self.bench.replace(bench)
+                && !r.rays.adaptive
+            {
+                r.rays.no_longer((*old.buffer).clone());
             }
         }
         Ok(())
     }
 
+    /// Uses the same fence-protected upload pieces as transforms and argument tables.
+    fn decode_table(&mut self, runs: &[Run], [input, output]: [u64; 2]) -> u64 {
+        let (offset, data) = self.room(ROW_BYTES * runs.len() as u64, 16);
+        for (i, run) in runs.iter().enumerate() {
+            let mut row = [0u32; 8];
+            row[..5].copy_from_slice(&run.words);
+            row[5] = (run.from[0] - input) as u32;
+            row[6] = (run.to - output) as u32;
+            // SAFETY: one aligned row per job, bounded by MAX_ROWS.
+            unsafe { data.cast::<[u32; 8]>().add(i).write(row) };
+        }
+        self.r.views.tables.va + offset
+    }
+
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
+            if self.r.rays.adaptive && b.used != 0 {
+                b.used_at(self.r.rays.now_frame());
+                self.open.as_mut().expect("a list is open").held.push(b.buffer.clone());
+            }
             b.used = 0;
         }
         if batch.builds.is_empty() {
@@ -570,26 +675,43 @@ impl Recorder {
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
-            let run = |runs: &[Run]| {
-                let mut last = None;
-                for step in runs {
-                    if last != Some(step.step) {
-                        last = Some(step.step);
-                        list.SetPipelineState(r.rays.program(step.step));
-                    }
-                    list.SetComputeRoot32BitConstants(0, &step.words);
-                    list.SetComputeRootShaderResourceView(1, step.from[0]);
-                    list.SetComputeRootShaderResourceView(2, step.from[1]);
-                    list.SetComputeRootUnorderedAccessView(3, step.to);
-                    list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
-                    list.Dispatch(step.groups, 1, 1);
-                }
-            };
             if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
                 list.SetComputeRootSignature(r.rays.signature());
                 self.state = 0;
-                self.sets[1] = Set::default();
+                self.sets[1].anew(0);
             }
+            let mut run = |mut runs: &[Run]| {
+                let mut last = None;
+                while let Some(step) = runs.first() {
+                    let (rows, width) = if r.rays.batched.is_some() { decode_span(runs) } else { (1, step.groups) };
+                    let table = rows > 1;
+                    if last != Some((step.step, table)) {
+                        last = Some((step.step, table));
+                        let pso = if table { &r.rays.batched.as_ref().unwrap()[step.step as usize] } else { r.rays.program(step.step) };
+                        list.SetPipelineState(pso);
+                    }
+                    if table {
+                        let binding = step.binding.unwrap();
+                        let jobs = self.decode_table(&runs[..rows], binding);
+                        list.SetComputeRootShaderResourceView(1, binding[0]);
+                        list.SetComputeRootShaderResourceView(2, jobs);
+                        list.SetComputeRootUnorderedAccessView(3, binding[1]);
+                    } else {
+                        list.SetComputeRoot32BitConstants(0, &step.words);
+                        list.SetComputeRootShaderResourceView(1, step.from[0]);
+                        list.SetComputeRootShaderResourceView(2, step.from[1]);
+                        list.SetComputeRootUnorderedAccessView(3, step.to);
+                        list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                    }
+                    list.Dispatch(width, rows as u32, 1);
+                    if matches!(step.step, Step::Triangles | Step::Corners)
+                        && let Some(d) = &mut batch.decode
+                    {
+                        d.dispatched();
+                    }
+                    runs = &runs[rows..];
+                }
+            };
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
                 rays::barrier_unpack(&list);
@@ -632,11 +754,43 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                list.CopyBufferRegion(buffer, to, bench.buffer.as_ref(), at - bench.va, 8);
             }
         }
         self.tracker.memory();
         self.worked = true;
+        if let (Some(diag), Some(decode)) = (&r.rays.decode_diag, batch.decode) {
+            diag.add(decode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn batched_spans_respect_kernel_both_resources_and_upload_piece() {
+        let job = |step, groups, binding| Run { step, groups, binding, words: vec![], from: [0; 2], to: 0, beside: 0 };
+        let same = Some([1, 2]);
+        let runs = [
+            job(Step::Triangles, 1, same),
+            job(Step::Triangles, 4, same),
+            job(Step::Triangles, 2, same),
+            job(Step::Corners, 3, same),
+            job(Step::Corners, 2, same),
+            job(Step::Corners, 4, Some([2, 2])),
+            job(Step::Corners, 5, Some([2, 3])),
+            job(Step::Corners, 1, None),
+            job(Step::Corners, 1, None),
+        ];
+        assert_eq!(decode_span(&runs), (3, 4));
+        assert_eq!(decode_span(&runs[3..]), (2, 3));
+        for n in 5..runs.len() {
+            assert_eq!(decode_span(&runs[n..]).0, 1);
+        }
+        let many: Vec<_> = (0..MAX_ROWS + 1).map(|_| job(Step::Corners, 8, same)).collect();
+        assert_eq!(decode_span(&many), (MAX_ROWS, 8));
     }
 }
 

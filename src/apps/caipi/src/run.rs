@@ -459,6 +459,13 @@ pub fn run(
     // Direct guest CPU micro-architectural patches to the engine:
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { caipi_hle::color_filter::install(&hash, image.base()) };
+    // EngineHook inline CPU optimizations (`batch-list-fill`, `sound-flags`), anti-crash title fixes,
+    // and in-memory script bug fixes + high-FPS script timing (all byte-verified, retail build only).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe {
+        crate::enginehook_patches::install(&hash, image.base());
+        crate::script_fixes::install(&hash, image.base());
+    }
     // byte-verified, opt-in per switch; skipped completely if none is enabled.
     if title_opt_requested(|key| std::env::var(key).ok()) {
         crate::title_opt::install(&hash, image.base(), image.info());

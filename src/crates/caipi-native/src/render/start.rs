@@ -129,7 +129,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("CAIPI_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let programs = Programs::new(pipelines, Box::new(device::described), wait)
+        .with_fast_ptr(device::described_ptr)
+        .noted_in(drawn);
     super::clock::start(&device);
     super::vrs::init(&device);
     {

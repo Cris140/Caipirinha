@@ -17,7 +17,7 @@ if (-not $DISCORD_APP_ID -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
 $DISCORD_IMAGE      = ""             # opcional: nome de uma imagem em "Rich Presence > Art Assets"
 # Musica de fundo do launcher: assets\music.mp3 (sem o arquivo, nao toca nada).
 $MUSIC_VOLUME       = 0.12           # 0.0 (mudo) a 1.0 (volume cheio)
-$LAUNCHER_VERSION   = "v2.3.2"
+$LAUNCHER_VERSION   = "v2.3.3"
 $GITHUB_REPO        = "Cris140/Caipirinha"
 # Pagina de apoio ao autor (ultima etapa do assistente)
 $SUPPORT_URL        = "https://streamvip.com/cris140"
@@ -411,7 +411,7 @@ function Get-TextureDetailForVram($gpu, [bool]$Native) {
 #   Ranks: quem passa na frente de quem (so com mais de 12 threads).
 function Get-NativeThreads($cpu) {
     $t = [int]$cpu.Threads
-    $relay = if ($t -ge 16) { '4/3500' } elseif ($t -ge 13) { '3/3500' } elseif ($t -ge 12) { '2' } elseif ($t -ge 8) { '1' } else { '0' }
+    $relay = if ($t -ge 16) { '6/2500/1250' } elseif ($t -ge 12) { '4/2500/1250' } elseif ($t -ge 8) { '2/2500/1250' } else { '0' }
     return [PSCustomObject]@{
         Record = if ($t -ge 16) { 8 } elseif ($t -ge 12) { 7 } else { 5 }
         Relay  = $relay
@@ -1294,10 +1294,24 @@ function Build-LaunchEnv($cfg, $gpu, [string]$CacheDir, $autoProfile = $null) {
     if ($autoProfile -and $cfg.ConsoleModel -eq 'auto') {
         foreach ($rk in $autoProfile.EnvRemove) { $envMap.Remove($rk) }
         foreach ($sk in $autoProfile.EnvSet.Keys) { $envMap[$sk] = $autoProfile.EnvSet[$sk] }
-    } elseif ($cfg.ConsoleModel -eq 'potato') {
-        # No Modo Batata o RT esta desligado: nunca reservar VRAM extra para RT/mips/copias.
-        foreach ($rk in @('CAIPI_RT_WHOLE', 'CAIPI_PIECES_ON_GRAPHICS', 'CAIPI_PIECES_WHOLE', 'CAIPI_KEPT_MIPS_MB', 'CAIPI_CARD_COPIES_MB')) {
-            $envMap.Remove($rk)
+    } else {
+        # Em qualquer outro modo (Series X, Series S, PS5 Pro, Batata, padrao), a distribuicao
+        # de threads ainda precisa seguir a CPU real do PC para evitar gargalo ou contencao.
+        if ($autoProfile) {
+            $cpuThreadKeys = @(
+                'CAIPI_SUBRENDER_WORKERS', 'CAIPI_DSTORAGE_WORKERS', 'CAIPI_DEFER_THREADS',
+                'CAIPI_CORES', 'CAIPI_OPT_RECORD_PRIORITY', 'CAIPI_OPT_RECORD_PRIORITY_OLD'
+            )
+            foreach ($ck in $cpuThreadKeys) {
+                if ($autoProfile.EnvRemove -contains $ck) { $envMap.Remove($ck) }
+                if ($autoProfile.EnvSet.Contains($ck)) { $envMap[$ck] = $autoProfile.EnvSet[$ck] }
+            }
+        }
+        if ($cfg.ConsoleModel -eq 'potato') {
+            # No Modo Batata o RT esta desligado: nunca reservar VRAM extra para RT/mips/copias.
+            foreach ($rk in @('CAIPI_RT_WHOLE', 'CAIPI_PIECES_ON_GRAPHICS', 'CAIPI_PIECES_WHOLE', 'CAIPI_KEPT_MIPS_MB', 'CAIPI_CARD_COPIES_MB')) {
+                $envMap.Remove($rk)
+            }
         }
     }
 
@@ -3573,9 +3587,9 @@ if ($DirectPlay) {
                                                     <TextBlock Text="Modelo DLSS (Preset)" FontSize="12" FontWeight="SemiBold" Foreground="#D4CCE8" Margin="0,0,0,5"/>
                                                     <ComboBox x:Name="CmbDlssPreset">
                                                         <ComboBoxItem Tag="Auto" Content="Automático por GPU (Recomendado)"/>
-                                                        <ComboBoxItem Tag="E" Content="Preset E (CNN — Leve p/ RTX 20/30)"/>
-                                                        <ComboBoxItem Tag="K" Content="Preset K (Transformer v1 — RTX 40/50)"/>
-                                                        <ComboBoxItem Tag="M" Content="Preset M (Transformer v2 — Pesado)"/>
+                                                        <ComboBoxItem Tag="E" Content="Preset E (CNN &#x2014; Leve p/ RTX 20/30)"/>
+                                                        <ComboBoxItem Tag="K" Content="Preset K (Transformer v1 &#x2014; RTX 40/50)"/>
+                                                        <ComboBoxItem Tag="M" Content="Preset M (Transformer v2 &#x2014; Pesado)"/>
                                                     </ComboBox>
                                                 </StackPanel>
                                                 <StackPanel Grid.Column="2">
@@ -3641,7 +3655,7 @@ if ($DirectPlay) {
                                                             <TextBlock Text="ANTI-STUTTER" FontSize="9.5" FontWeight="Bold" Foreground="#3CE398"/>
                                                         </Border>
                                                     </StackPanel>
-                                                    <TextBlock Text="Mantém em RAM os pipelines usados (drawn-pipelines.txt). Downside: usa ~1,5–3 GB extras de RAM e +5–10s no menu." FontSize="11.5" Foreground="#9B90BA" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                                    <TextBlock Text="Mantém em RAM os pipelines usados (drawn-pipelines.txt). Downside: usa ~1,5&#x2013;3 GB extras de RAM e +5&#x2013;10s no menu." FontSize="11.5" Foreground="#9B90BA" TextWrapping="Wrap" Margin="0,2,0,0"/>
                                                 </StackPanel>
                                                 <CheckBox x:Name="ChkResidentPipelines" Grid.Column="1" Style="{StaticResource ToggleSwitchOnly}"/>
                                             </Grid>
@@ -3660,7 +3674,7 @@ if ($DirectPlay) {
                                                             <TextBlock Text="WAIT 2ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" Foreground="#C4B6E8"/>
                                                         </Border>
                                                     </StackPanel>
-                                                    <TextBlock Text="Evita congelamentos longos em shaders novos (CAIPI_PIPELINE_WAIT_MS=2). Um objeto inédito pode piscar 1–3 frames na 1ª vez." FontSize="11.5" Foreground="#9B90BA" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                                    <TextBlock Text="Evita congelamentos longos em shaders novos (CAIPI_PIPELINE_WAIT_MS=2). Um objeto inédito pode piscar 1&#x2013;3 frames na 1ª vez." FontSize="11.5" Foreground="#9B90BA" TextWrapping="Wrap" Margin="0,2,0,0"/>
                                                 </StackPanel>
                                                 <CheckBox x:Name="ChkPipelineWait" Grid.Column="1" Style="{StaticResource ToggleSwitchOnly}"/>
                                             </Grid>
@@ -3737,7 +3751,7 @@ if ($DirectPlay) {
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" Margin="0,0,14,0">
-                                                <TextBlock x:Name="TxtBCPackTitle" Text="Pré-aquecer texturas BCPack (prewarm-dstorage) — RESOLVE STUTTERS" FontSize="13" FontWeight="SemiBold" Foreground="#3CE398" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="TxtBCPackTitle" Text="Pré-aquecer texturas BCPack (prewarm-dstorage) &#x2014; RESOLVE STUTTERS" FontSize="13" FontWeight="SemiBold" Foreground="#3CE398" TextWrapping="Wrap"/>
                                                 <TextBlock Text="Descomprime antecipadamente todas as texturas no cache. Ocupa ~15,65 GB em disco (altamente recomendável SSD/NVMe)." FontSize="11.5" Foreground="#B5D9CD" TextWrapping="Wrap" Margin="0,3,0,0"/>
                                             </StackPanel>
                                             <Button x:Name="BtnPrewarmBCPack" Grid.Column="1" Style="{StaticResource EmeraldBtn}" Content="Pré-aquecer Agora" Height="36" VerticalAlignment="Center"/>
@@ -3848,7 +3862,7 @@ if ($DirectPlay) {
                                                     </StackPanel>
                                                 </Grid>
 
-                                                <TextBlock Text="No modo Automático, os ícones mudam na hora para o último controle usado: Teclado e Mouse → teclas do PC; DualSense/DS4 → PlayStation; outro controle → Xbox. Funciona com o Modo de Entrada em Automático."
+                                                <TextBlock Text="No modo Automático, os ícones mudam na hora para o último controle usado: Teclado e Mouse &#x2192; teclas do PC; DualSense/DS4 &#x2192; PlayStation; outro controle &#x2192; Xbox. Funciona com o Modo de Entrada em Automático."
                                                            FontSize="11" Foreground="#9B90BA" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Border>
@@ -4022,7 +4036,7 @@ if ($DirectPlay) {
                                         <RowDefinition Height="*"/>
                                     </Grid.RowDefinitions>
                                     <Border Grid.Row="0" Background="#121B2E" BorderBrush="#24426B" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,4,10">
-                                        <TextBlock x:Name="TxtCtrlCaptureHint1" Text="Clique em uma tecla para reatribuir (teclado ou Mouse1–Mouse5). Pressione Esc para cancelar ou × para desvincular." FontSize="11.5" Foreground="#8CD0FF" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="TxtCtrlCaptureHint1" Text="Clique em uma tecla para reatribuir (teclado ou Mouse1&#x2013;Mouse5). Pressione Esc para cancelar ou × para desvincular." FontSize="11.5" Foreground="#8CD0FF" TextWrapping="Wrap"/>
                                     </Border>
                                     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,6,6">
                                         <StackPanel x:Name="ListCtrlOnFoot"/>
@@ -4628,7 +4642,7 @@ function Update-GameStatusUI {
     if ($TxtWizGameDir.Text -ne $gDir) { $TxtWizGameDir.Text = $gDir }
     $script:SyncingText = $false
     if (Test-GameDir $gDir) {
-        Set-GameStateUI "OK — game_scarlett_master.exe encontrado!" "Executável encontrado" "Pronto" '#3CE398'
+        Set-GameStateUI "OK $([char]0x2014) game_scarlett_master.exe encontrado!" "Executável encontrado" "Pronto" '#3CE398'
     } elseif ($gDir) {
         Set-GameStateUI "Atenção: 'game_scarlett_master.exe' não encontrado nesta pasta." "Executável não encontrado" "Pasta inválida" '#FFBE4F'
     } else {
@@ -4641,16 +4655,16 @@ function Update-CacheStatusUI {
     $di = Get-DriveInfo $cDir
     $warn = if (-not $di.IsSsd) { '  [ATENÇÃO: HD mecânico! Recomenda-se SSD/NVMe]' } else { '' }
     $driveColor = if ($di.IsSsd) { '#5CC4FF' } else { '#FFBE4F' }
-    $TxtCacheDriveInfo.Text = "Disco $($di.Drive) ($($di.Media)) — $($di.FreeGB) GB livres$warn"
+    $TxtCacheDriveInfo.Text = "Disco $($di.Drive) ($($di.Media)) $([char]0x2014) $($di.FreeGB) GB livres$warn"
     $TxtCacheDriveInfo.Foreground = $driveColor
     $TxtSideDrive.Text = "Cache: $($di.Drive) $($di.Media) · $($di.FreeGB) GB"
     $TxtSideDrive.Foreground = $driveColor
     $dsDir = if ($cfg.DStorageDir) { $cfg.DStorageDir } else { Join-Path $cDir 'dstorage' }
     $dsReady = (Get-DirSizeGB $dsDir) -ge 10
     if ($dsReady) {
-        $TxtBCPackTitle.Text = "Pré-aquecer texturas BCPack (prewarm-dstorage) — CACHE PRONTO!"
+        $TxtBCPackTitle.Text = "Pré-aquecer texturas BCPack (prewarm-dstorage) $([char]0x2014) CACHE PRONTO!"
     } else {
-        $TxtBCPackTitle.Text = "Pré-aquecer texturas BCPack (prewarm-dstorage) — RESOLVE STUTTERS"
+        $TxtBCPackTitle.Text = "Pré-aquecer texturas BCPack (prewarm-dstorage) $([char]0x2014) RESOLVE STUTTERS"
     }
     Update-DStorageUI
 }
@@ -4665,7 +4679,7 @@ function Update-NvHeapUI {
         $PanelNvHeap.Visibility = 'Collapsed'
         return
     }
-    $TxtNvHeapTitle.Text = "NVIDIA Shader Heap (nv-profile --mb $($gpu.NvHeapMb)) — $($gpu.VramGB) GB VRAM"
+    $TxtNvHeapTitle.Text = "NVIDIA Shader Heap (nv-profile --mb $($gpu.NvHeapMb)) $([char]0x2014) $($gpu.VramGB) GB VRAM"
     if ($cfg.NvProfileApplied) {
         $TxtNvHeapBadge.Text = "NVIDIA Heap: Aplicado ($($gpu.NvHeapMb) MB)"
         $TxtNvHeapBadge.Foreground = '#B9F7DA'
@@ -4743,7 +4757,7 @@ function Update-WizardStepperUI([int]$step) {
             $WizNavRows[$i].Cursor = 'Hand'
             $WizNavDots[$i].Background = '#143B2E'
             $WizNavDots[$i].BorderBrush = '#3CE398'
-            $WizNavNums[$i].Text = '✓'
+            $WizNavNums[$i].Text = [string][char]0x2713
             $WizNavNums[$i].Foreground = '#3CE398'
             $WizNavTxts[$i].Foreground = '#C8F5E1'
             $WizNavTxts[$i].FontWeight = 'SemiBold'
@@ -5950,7 +5964,7 @@ function Update-DStorageUI {
     $di = Get-DriveInfo $dsDir
     $have = Get-DirSizeGB $dsDir
     $where = if ($cfg.DStorageDir) { $dsDir } else { "$dsDir  (padrão, dentro do cache)" }
-    $info = "Disco $($di.Drive) ($($di.Media)) — $($di.FreeGB) GB livres — $have GB de texturas prontas"
+    $info = "Disco $($di.Drive) ($($di.Media)) $([char]0x2014) $($di.FreeGB) GB livres $([char]0x2014) $have GB de texturas prontas"
     $TxtWizDsDir.Text = "$where`n$info"
     $TxtDsDir.Text = $where
     $TxtDsDriveInfo.Text = $info
@@ -6322,10 +6336,10 @@ $script:CaptureStartedAt  = [DateTime]::MinValue
 
 $script:ControlsKeyDefs = @(
     # --- A pe e Acoes: Movimento ---
-    @{ Key='move_up';      Aliases=@('moveup');     Cat='OnFoot';  Group='Movimento';        Label='Andar para frente / Acelerar'; Pad='LS↑';   Modern='W';         Classic='W';          Tip='Mover para frente a pé ou acelerar em veículos.' }
-    @{ Key='move_down';    Aliases=@('movedown');   Cat='OnFoot';  Group='Movimento';        Label='Andar para trás / Frear';      Pad='LS↓';   Modern='S';         Classic='S';          Tip='Mover para trás a pé ou frear/ré em veículos.' }
+    @{ Key='move_up';      Aliases=@('moveup');     Cat='OnFoot';  Group='Movimento';        Label='Andar para frente / Acelerar'; Pad="LS$([char]0x2191)";   Modern='W';         Classic='W';          Tip='Mover para frente a pé ou acelerar em veículos.' }
+    @{ Key='move_down';    Aliases=@('movedown');   Cat='OnFoot';  Group='Movimento';        Label='Andar para trás / Frear';      Pad="LS$([char]0x2193)";   Modern='S';         Classic='S';          Tip='Mover para trás a pé ou frear/ré em veículos.' }
     @{ Key='move_left';    Aliases=@('moveleft');   Cat='OnFoot';  Group='Movimento';        Label='Mover à esquerda / Virar';     Pad='LS←';   Modern='A';         Classic='A';          Tip='Deslocar à esquerda a pé ou virar à esquerda.' }
-    @{ Key='move_right';   Aliases=@('moveright');  Cat='OnFoot';  Group='Movimento';        Label='Mover à direita / Virar';      Pad='LS→';   Modern='D';         Classic='D';          Tip='Deslocar à direita a pé ou virar à direita.' }
+    @{ Key='move_right';   Aliases=@('moveright');  Cat='OnFoot';  Group='Movimento';        Label='Mover à direita / Virar';      Pad="LS$([char]0x2192)";   Modern='D';         Classic='D';          Tip='Deslocar à direita a pé ou virar à direita.' }
     @{ Key='walk';         Aliases=@();             Cat='OnFoot';  Group='Movimento';        Label='Caminhar devagar (segurar)';   Pad='Walk';  Modern='none';      Classic='G';          Tip='Segure para caminhar devagar (usa walk_scale).' }
 
     # --- A pe e Acoes: Acoes Principais ---
@@ -6345,10 +6359,10 @@ $script:ControlsKeyDefs = @(
     @{ Key='aim_key';      Aliases=@('lt');         Cat='OnFoot';  Group='Ações Principais'; Label='Mirar / Frear (Teclado)';      Pad='LT';    Modern='Z';         Classic='Z';          Tip='Alternativa de teclado ao gatilho esquerdo (RMB já mira).' }
 
     # --- A pe e Acoes: D-Pad e Menus ---
-    @{ Key='dpad_up';      Aliases=@('dpadup');     Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Cima (Celular)';         Pad='D-↑';   Modern='Up';        Classic='Up, T';      Tip='D-Pad Cima (abrir celular / navegar menu).' }
-    @{ Key='dpad_down';    Aliases=@('dpaddown');   Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Baixo (Personagem)';     Pad='D-↓';   Modern='Down';      Classic='Down';       Tip='D-Pad Baixo (troca de personagem / menu).' }
+    @{ Key='dpad_up';      Aliases=@('dpadup');     Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Cima (Celular)';         Pad="D-$([char]0x2191)";   Modern='Up';        Classic='Up, T';      Tip='D-Pad Cima (abrir celular / navegar menu).' }
+    @{ Key='dpad_down';    Aliases=@('dpaddown');   Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Baixo (Personagem)';     Pad="D-$([char]0x2193)";   Modern='Down';      Classic='Down';       Tip='D-Pad Baixo (troca de personagem / menu).' }
     @{ Key='dpad_left';    Aliases=@('dpadleft');   Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Esquerda';               Pad='D-←';   Modern='Left';      Classic='Left';       Tip='D-Pad Esquerda (ação contextual / menu).' }
-    @{ Key='dpad_right';   Aliases=@('dpadright');  Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Direita';                Pad='D-→';   Modern='Right';     Classic='Right';      Tip='D-Pad Direita (interação / menu).' }
+    @{ Key='dpad_right';   Aliases=@('dpadright');  Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='D-Pad Direita';                Pad="D-$([char]0x2192)";   Modern='Right';     Classic='Right';      Tip='D-Pad Direita (interação / menu).' }
     @{ Key='confirm';      Aliases=@();             Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='Confirmar em Menus';           Pad='A';     Modern='Enter';     Classic='Enter';      Tip='Tecla extra de confirmação em menus (Xbox A).' }
     @{ Key='cancel';       Aliases=@();             Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='Voltar / Cancelar em Menus';   Pad='B';     Modern='Backspace'; Classic='Backspace';  Tip='Tecla extra de voltar/cancelar (Xbox B).' }
     @{ Key='pause';        Aliases=@();             Cat='OnFoot';  Group='D-Pad e Atalhos';  Label='Atalho de Pausa';              Pad='Menu';  Modern='P';         Classic='P';          Tip='Tecla alternativa para pausar.' }
@@ -6366,10 +6380,10 @@ $script:ControlsKeyDefs = @(
     # --- Aeronaves e Helicopteros ---
     @{ Key='flight_throttle_up';   Aliases=@('flightthrottleup');   Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Acelerar / Subir';          Pad='RT';  Modern='none'; Classic='NumAdd';      Tip='Potência do avião ou subida do helicóptero (LMB também acelera).' }
     @{ Key='flight_throttle_down'; Aliases=@('flightthrottledown'); Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Frear / Descer';            Pad='LT';  Modern='none'; Classic='NumSubtract'; Tip='Reduzir potência / descer helicóptero (RMB também freia).' }
-    @{ Key='flight_pitch_down';    Aliases=@('flightpitchdown');    Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Inclinar Nariz p/ Baixo';   Pad='LS↑'; Modern='none'; Classic='W, Num8';     Tip='Pitch para frente (nariz para baixo).' }
-    @{ Key='flight_pitch_up';      Aliases=@('flightpitchup');      Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Inclinar Nariz p/ Cima';    Pad='LS↓'; Modern='none'; Classic='S, Num5';     Tip='Pitch para trás (decolar / subir nariz).' }
+    @{ Key='flight_pitch_down';    Aliases=@('flightpitchdown');    Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Inclinar Nariz p/ Baixo';   Pad="LS$([char]0x2191)"; Modern='none'; Classic='W, Num8';     Tip='Pitch para frente (nariz para baixo).' }
+    @{ Key='flight_pitch_up';      Aliases=@('flightpitchup');      Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Inclinar Nariz p/ Cima';    Pad="LS$([char]0x2193)"; Modern='none'; Classic='S, Num5';     Tip='Pitch para trás (decolar / subir nariz).' }
     @{ Key='flight_roll_left';     Aliases=@('flightrollleft');     Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Rolar para Esquerda';       Pad='LS←'; Modern='none'; Classic='A, Num4';     Tip='Inclinar asas para a esquerda.' }
-    @{ Key='flight_roll_right';    Aliases=@('flightrollright');    Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Rolar para Direita';        Pad='LS→'; Modern='none'; Classic='D, Num6';     Tip='Inclinar asas para a direita.' }
+    @{ Key='flight_roll_right';    Aliases=@('flightrollright');    Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Rolar para Direita';        Pad="LS$([char]0x2192)"; Modern='none'; Classic='D, Num6';     Tip='Inclinar asas para a direita.' }
     @{ Key='flight_yaw_left';      Aliases=@('flightyawleft');      Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Leme / Guinada Esquerda';   Pad='X';   Modern='none'; Classic='Q, Num7';     Tip='Virar o leme à esquerda.' }
     @{ Key='flight_yaw_right';     Aliases=@('flightyawright');     Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Leme / Guinada Direita';    Pad='B';   Modern='none'; Classic='E, Num9';     Tip='Virar o leme à direita.' }
     @{ Key='flight_fire';          Aliases=@('flightfire');         Cat='Vehicle'; Group='Aeronaves e Helicópteros (Assento de Piloto)'; Label='Disparar Armas da Aeronave';Pad='RB';  Modern='none'; Classic='Space, Num0'; Tip='Dispara armamento da aeronave.' }
@@ -6528,7 +6542,7 @@ function Update-KeycapVisual([string]$KeyName) {
         $btn.BorderBrush = '#FF3B9A'
         $btn.Foreground  = '#FFE2F2'
     } elseif (-not $val -or $val -ieq 'none' -or $val -ieq 'unbound') {
-        $btn.Content     = '—'
+        $btn.Content     = [string][char]0x2014
         $btn.Background  = '#0D0B18'
         $btn.BorderBrush = '#282142'
         $btn.Foreground  = '#70658F'
@@ -7453,7 +7467,7 @@ $BtnSaveOnly.Add_Click({
 })
 
 # ==============================================================================
-# AUTO-ATUALIZADOR (GitHub Releases — funciona no zip pessoal e no publico)
+# AUTO-ATUALIZADOR (GitHub Releases - funciona no zip pessoal e no publico)
 # ==============================================================================
 function ConvertTo-ComparableVersion([string]$Tag) {
     $clean = ("$Tag" -replace '^[vV]', '').Trim()
@@ -7805,7 +7819,7 @@ function Start-BackgroundUpdateCheck {
                "Seus saves, configurações, controles, cache de pipelines e Discord serão preservados.`n"
         if ($notes) { $msg += "`nNovidades:`n$notes`n" }
         $msg += "`nDeseja baixar e atualizar agora?"
-        $ans = [System.Windows.MessageBox]::Show($window, $msg, "Atualização disponível — Caipirinha $($rel.Tag)", "YesNo", "Information")
+        $ans = [System.Windows.MessageBox]::Show($window, $msg, "Atualização disponível $([char]0x2014) Caipirinha $($rel.Tag)", "YesNo", "Information")
         if ($ans -eq [System.Windows.MessageBoxResult]::Yes) {
             Invoke-CaipiAutoUpdate $rel
         }

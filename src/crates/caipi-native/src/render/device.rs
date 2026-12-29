@@ -475,6 +475,16 @@ pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
     unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.words.clone())
 }
 
+/// Lock-free, refcount-free identity of the description words at `object` for per-recorder caching.
+#[inline]
+pub(super) fn described_ptr(object: usize) -> Option<usize> {
+    if object < 0x10000 {
+        return None;
+    }
+    // SAFETY: the engine names objects it holds.
+    unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| Arc::as_ptr(&p.words) as *const u8 as usize)
+}
+
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);

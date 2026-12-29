@@ -960,12 +960,13 @@ pub(super) struct Trial {
     pub state: Option<ID3D12PipelineState>,
 }
 
-/// What the driver has to keep of a pipeline, as it is now.
+/// What the driver has to keep of a pipeline, as it is now. None if it hands out nothing: a blob may come without a place or without a size.
 pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
-    // SAFETY: a plain question; the bytes are copied while the blob lives.
+    // SAFETY: plain questions; the bytes are copied while the blob lives.
     unsafe {
         let blob = state.GetCachedBlob().ok()?;
-        Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
+        let (at, len) = (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        (!at.is_null() && len > 0).then(|| std::slice::from_raw_parts(at, len).to_vec())
     }
 }
 

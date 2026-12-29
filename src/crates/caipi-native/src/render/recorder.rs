@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::apart::Apart;
 use super::asked;
 use super::behind::{Behind, Carry, Load};
 use super::by_turns::ByTurns;
@@ -39,7 +40,7 @@ use super::multidraw;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
-use super::rays::Rays;
+use super::rays::{self, Rays};
 use super::records::Says;
 use super::relay::{Closing, Held, List};
 use super::resources::{self, Name, What};
@@ -98,11 +99,13 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
+    /// Fence-scoped resources (e.g. RT index slices and adaptive scratch benches) held until GPU completion.
+    pub(crate) held: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl Open {
     pub(crate) fn new(list: ID3D12GraphicsCommandList7, number: usize) -> Open {
-        Open { relay: None, closing: None, list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() }
+        Open { relay: None, closing: None, list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), held: Vec::new() }
     }
 
     /// Waits until the list is closed, after it was ended. `false`: it could not be.
@@ -232,6 +235,8 @@ pub(crate) struct Renderer {
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     pub(crate) counts: Counts,
+    /// Entries of ready tables the engine has written (cache-line separated across threads).
+    pub(crate) ready_written: Apart,
     whys: Mutex<HashMap<String, u64>>,
     /// Whether arguments that come from what the last ones came from are left as they are ([`Last`]): `CAIPI_PC_SAME`.
     same: ByTurns,
@@ -296,8 +301,6 @@ counts! {
     /// Those that lie in a row already, and those another draw of the frame had copied.
     runs_in_place,
     runs_again,
-    /// Entries of ready tables the engine has written.
-    ready_written,
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
@@ -367,6 +370,7 @@ impl Renderer {
             lists,
             ends: Ends::default(),
             counts: Counts::default(),
+            ready_written: Apart::default(),
             whys: Mutex::default(),
             same: ByTurns::of("CAIPI_PC_SAME"),
             waits: ByTurns::says(Some(std::env::var("CAIPI_PC_WAITS").as_deref().unwrap_or("1"))),
@@ -515,7 +519,7 @@ impl Renderer {
             n(&c.runs_kept),
             n(&c.runs_in_place),
             n(&c.runs_again),
-            n(&c.ready_written),
+            self.ready_written.load(Relaxed),
             n(&c.beside),
             n(&c.beside_bytes) >> 10,
             n(&self.pieces.most),
@@ -674,16 +678,21 @@ enum Kind {
     Views,
 }
 
+/// Cap on per-`Recorder` cached `Program` handles.
+const MAX_PROGRAM_CACHE: usize = 4096;
+
 /// The fixed state the list has.
 #[derive(Default, PartialEq, Clone, Copy)]
 struct Fixed {
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
+    raw_scissor: Option<[i32; 4]>,
     blend: Option<[u32; 4]>,
     stencil: Option<u32>,
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+    index_raw: Option<(u64, u32, u32)>,
     vrs: (u32, usize),
 }
 
@@ -756,11 +765,16 @@ pub(crate) struct Recorder {
     same: bool,
     tables: [[Table; 4]; 2],
     stamps: u64,
+    /// Cached `get::<u64>(r.engine.views)` base address (refreshed in `begin()`).
+    views_first: u64,
     /// Room for the words of a table ([`Self::words`]) and barrier scratch ([`Self::barriers`]).
     scratch: Vec<u32>,
     said_buf: Vec<Said>,
     fixed: Fixed,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    /// Raw `(title_addr, place, elements, stride)` cache for `vertex_buffers()` fast-skip.
+    vb_raw: [(u64, u64, u32, u32); 16],
+    vb_raw_count: usize,
     state: usize,
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
@@ -769,6 +783,9 @@ pub(crate) struct Recorder {
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
     program: Option<(usize, Arc<Program>)>,
+    /// Per-recorder lock-free cache of `object -> (words_ptr, Arc<Program>)`, bypassing
+    /// `Programs::by_object`'s global `RwLock` and `Arc<[u8]>` clones on cache hits.
+    program_cache: Map<usize, (usize, Arc<Program>)>,
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
@@ -788,7 +805,9 @@ pub(crate) struct Recorder {
     piece: (u64, u64),
     ring: (u64, u32),
     /// What builds of structures work in.
-    bench: Option<structures::Bench>,
+    bench: Option<rays::Bench>,
+    /// Parked bench slot registered with `Rays` for adaptive frame-end scratch trimming.
+    parked: Option<rays::BenchSlot>,
     /// Buffered consecutive graphics draws to merge into one `ExecuteIndirect` call.
     batch: multidraw::Batch,
     /// When true, `arguments()` updates `self.sets[0]` in RAM without emitting `SetGraphicsRoot*` on `list`.
@@ -845,15 +864,19 @@ impl Recorder {
             same: true,
             tables: Default::default(),
             stamps: 0,
+            views_first: 0,
             scratch: Vec::new(),
             said_buf: Vec::new(),
             fixed: Fixed::default(),
             vertices: Vec::new(),
+            vb_raw: [(0, 0, 0, 0); 16],
+            vb_raw_count: usize::MAX,
             state: 0,
             targets_of: None,
             bound: Vec::new(),
             object: 0,
             program: None,
+            program_cache: Map::default(),
             runs: Map::default(),
             copies: CopyCache::default(),
             rays_gen: 0,
@@ -865,6 +888,7 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            parked: None,
             batch: multidraw::Batch::default(),
             batch_suppress: false,
             raw_chains: super::raw_shadows::Chains::default(),
@@ -984,10 +1008,14 @@ impl Recorder {
         self.same = r.same.on();
         self.fixed = Fixed::default();
         self.vertices.clear();
+        self.vb_raw_count = usize::MAX;
         self.state = 0;
         self.targets_of = None;
         self.runs.clear();
         self.beside.clear();
+        if self.program_cache.len() > MAX_PROGRAM_CACHE {
+            self.program_cache.clear();
+        }
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
         // view was then.)
         let frame = r.ends.all();
@@ -999,6 +1027,8 @@ impl Recorder {
             self.copies.clear();
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
+        // SAFETY: variable of the engine's.
+        self.views_first = unsafe { get::<u64>(r.engine.views) };
         self.tracker.narrow = r.waits.on();
         self.tracker.enter();
         true
@@ -1667,7 +1697,7 @@ impl Recorder {
                 }
             };
             let plan = made.plan.clone();
-            let views_base = get::<u64>(r.engine.views);
+            let views_base = if self.views_first != 0 { self.views_first } else { get::<u64>(r.engine.views) };
             let record_at = |tables: &[Table; 4], i: usize, entry: u32| -> u64 {
                 let t = &tables[i];
                 if t.run != NONE {
@@ -2033,8 +2063,17 @@ impl Recorder {
         {
             return Some(of(p));
         }
+        if let Some(wptr) = self.r.programs.fast_ptr(object)
+            && let Some(&(cached_wptr, ref prog)) = self.program_cache.get(&object)
+            && cached_wptr == wptr
+        {
+            let (_, p) = self.program.insert((object, prog.clone()));
+            return Some(of(p));
+        }
         match self.r.programs.of(object) {
             Some(p) => {
+                let wptr = p.words_ptr();
+                self.program_cache.insert(object, (wptr, p.clone()));
                 let (_, p) = self.program.insert((object, p));
                 Some(of(p))
             }
@@ -2143,8 +2182,10 @@ impl Recorder {
             // SAFETY: descriptors of our own heaps, which stay as they are until the list has settled.
             unsafe { list.OMSetRenderTargets(&handles[..colours as usize], depth) };
             self.targets_of = Some((views, colours));
+            self.tracker.bind(&self.bound);
+        } else if !self.tracker.is_settled() {
+            self.tracker.bind(&self.bound);
         }
-        self.tracker.bind(&self.bound);
         Ok(())
     }
 
@@ -2154,19 +2195,24 @@ impl Recorder {
         // SAFETY: the caller's; plain settings on a list of ours, with values on our stack.
         unsafe {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
-            if self.fixed.viewport != Some(viewport) {
+            let vp_changed = self.fixed.viewport != Some(viewport);
+            if vp_changed {
                 self.flush_batch();
                 self.fixed.viewport = Some(viewport);
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
-            let [x, y, w, h, ..] = viewport.map(f32::from_bits);
-            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
-            if self.fixed.scissor != Some(scissor) {
-                self.flush_batch();
-                self.fixed.scissor = Some(scissor);
-                let [left, top, right, bottom] = scissor;
-                list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
+            let raw_scissor: [i32; 4] = ctx!(self, at::SCISSOR);
+            if vp_changed || self.fixed.raw_scissor != Some(raw_scissor) {
+                self.fixed.raw_scissor = Some(raw_scissor);
+                let [x, y, w, h, ..] = viewport.map(f32::from_bits);
+                let scissor = engine::scissor(raw_scissor, [x, y, w, h]);
+                if self.fixed.scissor != Some(scissor) {
+                    self.flush_batch();
+                    self.fixed.scissor = Some(scissor);
+                    let [left, top, right, bottom] = scissor;
+                    list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
+                }
             }
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
@@ -2219,12 +2265,21 @@ impl Recorder {
         // SAFETY: the caller's: an index buffer object of the engine's, or none.
         unsafe {
             let set = if object == 0 {
+                if self.fixed.index == Some((0, 0, false)) {
+                    return;
+                }
+                self.fixed.index_raw = None;
                 (0, 0, false)
             } else {
-                let (address, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
-                let address = self.r.space.title_address(address);
+                let (raw_addr, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
+                if self.fixed.index_raw == Some((raw_addr, count, stride)) {
+                    return;
+                }
+                let address = self.r.space.title_address(raw_addr);
                 self.reach("indices", address, u64::from(count) * u64::from(stride));
-                (self.r.space.va(address), count * stride, stride == 4)
+                let va = self.r.space.va(address);
+                self.fixed.index_raw = (va != 0).then_some((raw_addr, count, stride));
+                (va, count * stride, stride == 4)
             };
             if self.fixed.index != Some(set) {
                 self.flush_batch();
@@ -2241,7 +2296,7 @@ impl Recorder {
 
     unsafe fn vertex_buffers(&mut self, list: &List) {
         let count = ctx!(self, at::VERTEX_COUNT, u32).min(16) as usize;
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 16];
+        let mut raw = [(0u64, 0u64, 0u32, 0u32); 16];
         let mut n = 0;
         for i in 0..count {
             let object: usize = ctx!(self, at::VERTEX + 8 * i);
@@ -2250,19 +2305,38 @@ impl Recorder {
                 continue;
             }
             let place: u64 = ctx!(self, at::VERTEX_PLACE + 8 * i);
-            let (offset, step) = (place >> 32, place as u32);
             // SAFETY: the caller's: a vertex buffer object of the engine's.
-            let (address, elements, stride) =
+            let (raw_addr, elements, stride) =
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
+            raw[n] = (raw_addr, place, elements, stride);
+            n += 1;
+        }
+        if n == self.vb_raw_count && raw[..n] == self.vb_raw[..n] {
+            return;
+        }
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 16];
+        let mut all_valid = true;
+        for i in 0..n {
+            let (raw_addr, place, elements, stride) = raw[i];
+            let (offset, step) = (place >> 32, place as u32);
             let bytes = u64::from(stride) * u64::from(elements);
-            let address = self.r.space.title_address(address) + offset;
+            let address = self.r.space.title_address(raw_addr) + offset;
             self.reach("vertices", address, bytes.saturating_sub(offset).max(1));
-            views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.r.space.va(address),
+            let va = self.r.space.va(address);
+            if va == 0 {
+                all_valid = false;
+            }
+            views[i] = D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: va,
                 SizeInBytes: bytes.saturating_sub(offset) as u32,
                 StrideInBytes: step,
             };
-            n += 1;
+        }
+        if all_valid {
+            self.vb_raw[..n].copy_from_slice(&raw[..n]);
+            self.vb_raw_count = n;
+        } else {
+            self.vb_raw_count = usize::MAX;
         }
         if self.vertices != views[..n] {
             self.flush_batch();
@@ -2429,7 +2503,7 @@ impl Recorder {
     /// The persistent place of a record of the engine's, if it has one.
     fn persistent(&self, record: u64) -> Option<u32> {
         // SAFETY: a variable of the engine's.
-        let first = unsafe { get::<u64>(self.r.engine.views) };
+        let first = if self.views_first != 0 { self.views_first } else { unsafe { get::<u64>(self.r.engine.views) } };
         let place = record.wrapping_sub(first) / 32;
         (place < u64::from(TITLE)).then_some(place as u32)
     }
@@ -2443,7 +2517,8 @@ impl Recorder {
                 return EMPTY;
             }
             // SAFETY: a variable of the engine's.
-            let record = unsafe { get::<u64>(self.r.engine.views) } + 32 * u64::from(place);
+            let first = if self.views_first != 0 { self.views_first } else { unsafe { get::<u64>(self.r.engine.views) } };
+            let record = first + 32 * u64::from(place);
             let (slot, va) = self.r.views.told(place);
             return Cell { record, slot, short: 0, va, known: true };
         }
@@ -2477,8 +2552,16 @@ impl Recorder {
         match bytes {
             Some((address, len)) => {
                 let address = r.space.title_address(address);
-                self.reach("a view of bytes", address, len);
-                let short = if address % 16 == 0 { r.space.short(address, len).map_or(0, short_word) } else { 0 };
+                // Pass 28B: fused `backed()` + `va()` + `short()` lookup avoids 3-4 separate Space traversals.
+                let (va, short_opt) = match r.space.va_and_short_if_backed(address, len) {
+                    Some(hit) => hit,
+                    None => {
+                        self.reach("a view of bytes", address, len);
+                        let short = if address % 16 == 0 { r.space.short(address, len) } else { None };
+                        (r.space.va(address), short)
+                    }
+                };
+                let short = short_opt.map_or(0, short_word);
                 if short == 0 && constants.is_some() {
                     // SAFETY: bytes the card would read.
                     if let Some((va, short)) = unsafe { self.copy_constants(address, len as u32) } {
@@ -2486,7 +2569,7 @@ impl Recorder {
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
-                Cell { record, slot: NONE, short, va: r.space.va(address), known: true }
+                Cell { record, slot: NONE, short, va, known: true }
             }
             None => Cell { record, slot: NONE, short: 0, va: 0, known: true },
         }
@@ -2654,7 +2737,7 @@ impl Recorder {
             let mut words = std::mem::take(&mut self.scratch);
             words.clear();
             words.reserve(count as usize);
-            let views_base = get::<u64>(r.engine.views);
+            let views_base = if self.views_first != 0 { self.views_first } else { get::<u64>(r.engine.views) };
             if !special && run == NONE {
                 let cells_len = self.tables[n][i].cells.len();
                 for e in 0..count {
@@ -2795,7 +2878,7 @@ impl Recorder {
                 stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, nothing));
             }
             for run in stage.srvs.iter().chain(&stage.uavs) {
-                if !all && !run.views.iter().any(|(_, v)| among(changed, v.slot)) {
+                if !all && run.slot_mask != u64::MAX && (changed & run.slot_mask) == 0 {
                     continue;
                 }
                 let (slot, of_run) = self.run(n, roots, run, &stage.halves);
@@ -2866,6 +2949,10 @@ impl Recorder {
                     }
                 }
                 WordsAt::View { param } => {
+                    let was_bound = self.sets[n].values[param as usize] != u64::MAX;
+                    if self.sets[n].has(param, words) && was_bound {
+                        return;
+                    }
                     let (at, to) = self.room(256, 256);
                     std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
                     self.set(list, n, param, Kind::Constants, r.views.tables.va + at);

@@ -748,6 +748,72 @@ impl Space {
         self.window_at(address).map_or(0, |w| w.va + address % STEP)
     }
 
+    /// Pass 28B: fused `backed()` + `va()` + `short()` fast path for `Recorder::look_up()`.
+    /// Performs one `arena` check or one `part()` + `shown_at` load instead of 3-4 separate lookups.
+    #[inline]
+    pub(crate) fn va_and_short_if_backed(&self, address: u64, len: u64) -> Option<(u64, Option<u64>)> {
+        if address == 0 || !Self::holds(address, len) {
+            return None;
+        }
+        if let Some(b) = self.arena.get()
+            && address.wrapping_sub(b.address) < b.len
+            && (address - b.address) + len <= b.len
+        {
+            let va = b.va + (address - b.address);
+            let short = if address % 16 != 0 {
+                None
+            } else if address + len <= SHORT {
+                Some(address)
+            } else if address - b.address < b.named {
+                (b.short != 0).then(|| b.short + (address - b.address))
+            } else {
+                let found = self.second(address, len);
+                if found.is_none() {
+                    self.counts.no_second.fetch_add(1, Relaxed);
+                }
+                found
+            };
+            return Some((va, short));
+        }
+        let g0 = address / GRANULE;
+        let p = self.part(g0 / PER)?;
+        let bits = p.shown_at[(g0 % PER) as usize].load(Acquire);
+        let n = bits & BLOCK;
+        if n != 0 {
+            if let Some(s) = self.shown[usize::from(n) - 1].get()
+                && address + len <= s.to
+            {
+                return Some((s.va + (address - s.from), None));
+            }
+            return None;
+        }
+        if !Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
+            return None;
+        }
+        let va = self.window_at(address)?.va + address % STEP;
+        let short = if address % 16 != 0 {
+            None
+        } else if address + len <= SHORT {
+            Some(address)
+        } else {
+            let last_g = (address + len.max(1) - 1) / GRANULE;
+            let fast = if last_g == g0 {
+                let sn = p.second[(g0 % PER) as usize].load(Acquire);
+                (sn != 0).then(|| self.second_from + u64::from(sn - 1) * GRANULE + address % GRANULE)
+            } else {
+                None
+            };
+            fast.or_else(|| {
+                let found = self.second(address, len);
+                if found.is_none() {
+                    self.counts.no_second.fetch_add(1, Relaxed);
+                }
+                found
+            })
+        };
+        Some((va, short))
+    }
+
     /// What lies at one of the card's addresses, for the report of a card that stopped.
     pub(crate) fn what_is(&self, va: u64) -> Option<String> {
         if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {

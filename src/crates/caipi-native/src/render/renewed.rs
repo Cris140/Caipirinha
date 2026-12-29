@@ -16,14 +16,48 @@ use super::desc::Stage;
 /// What the frames before leave of the light from other surfaces.
 const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
 
+/// Pass 30 (Nerr): the 6 RT reflection V-buffer compute shaders rewritten with O(1) `WaveMatch`
+/// ray-binning histograms (replacing 32-pass `WaveReadLaneFirst + WaveActiveBallot` loops).
+const RAY_BIN: [u64; 6] = [
+    0x08e5_0a38_1bf0_a55d,
+    0x0fa0_a1fc_b90a_8d21,
+    0x381e_f164_94cc_782d,
+    0x41d9_4341_5588_0e8a,
+    0x6d7f_e774_5ab9_c6d8,
+    0x8e5d_070d_8d47_93ea,
+];
+
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 2] = [
+static RENEWED: [(u64, &[&[u8]]); 8] = [
     (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
     (LIGHT, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
+    (0x08e5_0a38_1bf0_a55d, &[include_bytes!("../../shaders/programs/08e50a381bf0a55d.dxil")]),
+    (0x0fa0_a1fc_b90a_8d21, &[include_bytes!("../../shaders/programs/0fa0a1fcb90a8d21.dxil")]),
+    (0x381e_f164_94cc_782d, &[include_bytes!("../../shaders/programs/381ef16494cc782d.dxil")]),
+    (0x41d9_4341_5588_0e8a, &[include_bytes!("../../shaders/programs/41d9434155880e8a.dxil")]),
+    (0x6d7f_e774_5ab9_c6d8, &[include_bytes!("../../shaders/programs/6d7fe7745ab9c6d8.dxil")]),
+    (0x8e5d_070d_8d47_93ea, &[include_bytes!("../../shaders/programs/8e5d070d8d4793ea.dxil")]),
 ];
 
 fn on(said: &str) -> bool {
     matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// Whether the Pass 30 O(1) `WaveMatch` RT ray-binning shaders are active (`CAIPI_RAY_BIN_OPT=0` opts out).
+fn ray_bin_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CAIPI_RAY_BIN_OPT").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
+        if enabled {
+            tracing::info!("PC renderer: WaveMatch O(1) RT ray-binning shaders enabled (6 V-buffer passes; CAIPI_RAY_BIN_OPT=0 disables)");
+        } else {
+            tracing::info!("PC renderer: CAIPI_RAY_BIN_OPT=0: keeping pack RT ray-binning shaders");
+        }
+        enabled
+    })
 }
 
 /// Whether the pack's own [`LIGHT`] runs (default: off unless `CAIPI_STEADY_INDIRECT_LIGHT=1`).
@@ -124,11 +158,11 @@ pub(super) fn same_interface(old: &[u8], new: &[u8]) -> bool {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    of_with(hash, stage, code, light_stays())
+    of_with(hash, stage, code, light_stays(), ray_bin_on())
 }
 
-fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static [u8]> {
-    if stage != Stage::Compute || hash == LIGHT && stays {
+fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool, ray_bin: bool) -> Option<&'static [u8]> {
+    if stage != Stage::Compute || (hash == LIGHT && stays) || (!ray_bin && RAY_BIN.contains(&hash)) {
         return None;
     }
     let forms = RENEWED.iter().find(|r| r.0 == hash)?.1;
@@ -146,12 +180,14 @@ mod tests {
             for (n, form) in forms.iter().enumerate() {
                 assert!(form.starts_with(b"DXBC") && u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize == form.len(), "{hash:016x}");
                 assert!(!declared(form).unwrap().is_empty());
-                assert_eq!(of_with(hash, Stage::Compute, form, false).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
+                assert_eq!(of_with(hash, Stage::Compute, form, false, true).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
-            assert!(of_with(hash, Stage::Pixel, forms[0], false).is_none());
+            assert!(of_with(hash, Stage::Pixel, forms[0], false, true).is_none());
         }
         let light_form = RENEWED.iter().find(|r| r.0 == LIGHT).unwrap().1[0];
-        assert!(of_with(LIGHT, Stage::Compute, light_form, true).is_none());
+        assert!(of_with(LIGHT, Stage::Compute, light_form, true, true).is_none());
+        let ray_bin_form = RENEWED.iter().find(|r| r.0 == RAY_BIN[0]).unwrap().1[0];
+        assert!(of_with(RAY_BIN[0], Stage::Compute, ray_bin_form, false, false).is_none());
     }
 
     #[test]

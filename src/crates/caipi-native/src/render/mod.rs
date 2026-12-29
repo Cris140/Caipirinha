@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3
 
 mod ahead;
 pub(crate) mod ambient;
+mod apart;
 pub(crate) mod asked;
 mod behind;
 mod beside;

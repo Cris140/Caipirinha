@@ -12,6 +12,8 @@
 launcher-config.json
 discord-id.txt
 undervolt-logon.ps1
+Jogar-Nativo.cmd
+assets/icon-auto.ico
 *.log
 logs/
 

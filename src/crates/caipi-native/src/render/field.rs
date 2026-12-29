@@ -217,6 +217,11 @@ impl Field {
     }
 
     pub(super) fn frame(&self, now: u64) {
+        self.frame_with_retention(now, KEPT);
+    }
+
+    /// Changes only the grace period for empty heaps, never the list or mapper fences.
+    pub(super) fn frame_with_retention(&self, now: u64, keep: u64) {
         let mut b = self.lock();
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
@@ -233,7 +238,7 @@ impl Field {
             }
         }
         let mut freed = Vec::new();
-        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
+        while b.empty.front().is_some_and(|&(since, _, at)| since + keep <= now || card::is_done_with(at)) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
             // (Used again since: if it ran empty again, that is written down behind this one.)
             let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);

@@ -224,11 +224,24 @@ impl Place {
 
     /// It is there still, with all that was in it.
     pub(super) fn is_there(&self) -> bool {
-        local().is_some_and(|local| self.is_in(&local))
+        self.current_bytes().is_some()
     }
 
+    /// Its current size on disk if it is still the same file and has not shrunk.
+    pub(super) fn current_bytes(&self) -> Option<u64> {
+        local().and_then(|local| self.current_bytes_in(&local))
+    }
+
+    fn current_bytes_in(&self, local: &Path) -> Option<u64> {
+        if !number(&self.name) {
+            return None;
+        }
+        Self::now(local, &self.name).filter(|now| now.made == self.made && now.bytes >= self.bytes).map(|now| now.bytes)
+    }
+
+    #[cfg(test)]
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+        self.current_bytes_in(local).is_some()
     }
 }
 

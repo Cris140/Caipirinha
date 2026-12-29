@@ -389,6 +389,7 @@ mod tests {
                 srvs: vec![Run {
                     param: 3,
                     count: 1,
+                    slot_mask: 1u64 << 2,
                     views: vec![(0, TableView { slot: 2, entry: 0, shift_index: 0, shape: 2 })],
                 }],
                 uavs: Vec::new(),

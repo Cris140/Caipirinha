@@ -43,6 +43,7 @@ type Known = (Arc<[u8]>, Option<Arc<Program>>);
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     describe: Describe,
+    describe_ptr: Option<fn(usize) -> Option<usize>>,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
@@ -70,6 +71,12 @@ impl Program {
         self.of.compute == Some(hash)
     }
 
+    /// Raw pointer identity of the engine's description words (`Arc<[u8]>`), for lock-free per-recorder caching.
+    #[inline]
+    pub(crate) fn words_ptr(&self) -> usize {
+        Arc::as_ptr(&self.words) as *const u8 as usize
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -83,7 +90,22 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs {
+            pipelines,
+            describe,
+            describe_ptr: None,
+            by_object: RwLock::default(),
+            wait,
+            drawn: None,
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
+    }
+
+    /// Registers a lock-free, refcount-free pointer identity lookup matching `describe`.
+    pub(crate) fn with_fast_ptr(mut self, f: fn(usize) -> Option<usize>) -> Programs {
+        self.describe_ptr = Some(f);
+        self
     }
 
     /// Writes down from now on what is drawn with.
@@ -133,6 +155,12 @@ impl Programs {
         if let Some(d) = &self.drawn {
             d.note(of, quad, words);
         }
+    }
+
+    /// Lock-free identity check for `object` (matches `Arc::ptr_eq` in [`Self::of`]).
+    #[inline]
+    pub(crate) fn fast_ptr(&self, object: usize) -> Option<usize> {
+        self.describe_ptr.and_then(|f| f(object))
     }
 
     /// What an API object of the engine's draws with. `None`: nobody knows it.

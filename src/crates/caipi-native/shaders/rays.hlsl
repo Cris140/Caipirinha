@@ -2,6 +2,8 @@
 //
 //   dxc -T cs_6_6 -E triangles -Fo rays_triangles.dxil rays.hlsl
 //   dxc -T cs_6_6 -E corners -Fo rays_corners.dxil rays.hlsl
+//   dxc -T cs_6_6 -D DECODE_TABLE -E triangles -Fo rays_triangles_batch.dxil rays.hlsl
+//   dxc -T cs_6_6 -D DECODE_TABLE -E corners -Fo rays_corners_batch.dxil rays.hlsl
 //   dxc -T cs_6_6 -E positions -Fo rays_positions.dxil rays.hlsl
 //   dxc -T cs_6_6 -E instances -Fo rays_instances.dxil rays.hlsl
 //
@@ -29,6 +31,19 @@ ByteAddressBuffer others : register(t1);
 RWByteAddressBuffer to : register(u0);
 RWByteAddressBuffer beside : register(u1);
 
+#ifdef DECODE_TABLE
+// One 32-byte row per geometry. Addresses and end stay relative to the original
+// aligned root so the packed-data bounds checks are identical to the scalar PSO.
+static uint count, at, end, most, turned, source_base, output_base;
+void select_job(uint row) {
+    uint4 a = others.Load4(row * 32);
+    uint3 b = others.Load3(row * 32 + 16);
+    count = a.x; at = a.y; end = a.z; most = a.w;
+    turned = b.x; source_base = b.y; output_base = b.z;
+}
+#else
+static const uint source_base = 0, output_base = 0;
+void select_job(uint row) {}
 cbuffer Unpacking : register(b0) {
     // Triangles, or corners.
     uint count;
@@ -39,9 +54,10 @@ cbuffer Unpacking : register(b0) {
     // Triangles: the first corner and the last change places.
     uint turned;
 };
+#endif
 
 // (`a` on four bytes. An address given to the card directly has no end of its own.)
-uint word(uint a) { return a < end && end - a >= 4 ? from.Load(a) : 0; }
+uint word(uint a) { return a < end && end - a >= 4 ? from.Load(source_base + a) : 0; }
 uint half_word(uint a) { return (word(a & ~3u) >> (8 * (a & 2))) & 0xffff; }
 
 struct Packed {
@@ -64,6 +80,7 @@ uint3 triangle_at(Packed p, uint n) {
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void triangles(uint3 id : SV_DispatchThreadID) {
+    select_job(id.y);
     if (2 * id.x >= count) return;
     Packed p;
     p.blocks = word(at) & 0x1ffff;
@@ -72,12 +89,13 @@ void triangles(uint3 id : SV_DispatchThreadID) {
     if (p.words >= end || p.described > (end - p.words) / 4) p.described = 0;
     p.numbers = p.words + 4 * p.described;
     uint3 a = triangle_at(p, 2 * id.x), b = triangle_at(p, 2 * id.x + 1);
-    to.Store3(12 * id.x, uint3(a.x + (a.y << 16), a.z + (b.x << 16), b.y + (b.z << 16)));
+    to.Store3(output_base + 12 * id.x, uint3(a.x + (a.y << 16), a.z + (b.x << 16), b.y + (b.z << 16)));
 }
 
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void corners(uint3 id : SV_DispatchThreadID) {
+    select_job(id.y);
     if (id.x >= count) return;
     float3 begin = asfloat(uint3(word(at), word(at + 4), word(at + 8)));
     float3 far_a_step = asfloat(uint3(word(at + 16), word(at + 20), word(at + 24)));
@@ -86,7 +104,7 @@ void corners(uint3 id : SV_DispatchThreadID) {
     float3 p = float3(low >> 8, ((high & 0xffff) << 8) + (low & 0xff), high >> 16) * far_a_step + begin;
     uint3 bits = asuint(order == 0 ? p.zyx : order == 1 ? p.yzx : p);
     // (1e10, as bits: a comparison of floats may be taken for one of numbers.)
-    to.Store3(12 * id.x, any((bits & 0x7fffffff) > 0x501502f9) ? 0x7fc00000 : bits);
+    to.Store3(output_base + 12 * id.x, any((bits & 0x7fffffff) > 0x501502f9) ? 0x7fc00000 : bits);
 }
 
 cbuffer Keeping : register(b0) {
@@ -143,10 +161,12 @@ void positions(uint3 id : SV_DispatchThreadID) {
         if (geometry == 0) to.Store(place, geometries);
         if (geometry + 1 == geometries) to.Store(place + 4 + 4 * geometries, all_triangles);
     }
-    if (id.x >= 3 * here) return;
-    uint at = place + 4 * (geometries + 2) + 36 * first + 12 * id.x;
-    float4 p = float4(corner(number(id.x)), 1);
-    to.Store3(at, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+    if (id.x >= here) return;
+    uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
+    for (uint c = 0; c < 3; ++c) {
+        float4 p = float4(corner(number(3 * id.x + c)), 1);
+        to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+    }
 }
 
 // What the list of places says of memory without a structure, and of one whose triangles are not kept.
@@ -157,43 +177,7 @@ cbuffer Finding : register(b0) {
     uint many, descriptions, answers;
     // Where the structures' memory begins, and how many entries `others` has.
     uint low, high, entries;
-    // Camera eye in this TLAS's space, cull radius/distance ratio (0 = off, < 0 = reuse prior answers), max tris to inspect, pool size in bytes.
-    float eye_x, eye_y, eye_z, ratio;
-    uint most_tris, pool_len;
 };
-
-bool small_far(uint copy, uint4 d0, uint4 d1, uint4 d2) {
-    if (copy >= pool_len) return false;
-    uint room = pool_len - copy;
-    if (room < 8u) return false;
-    uint g = to.Load(copy);
-    if (g == 0u || g > 64u) return false;
-    uint head = 4u * (g + 2u);
-    if (room < head) return false;
-    uint tris = to.Load(copy + 4u * (g + 1u));
-    if (tris == 0u || tris > most_tris) return false;
-    if (room - head < 36u * tris) return false;
-    float3 lo = float3(3.0e38, 3.0e38, 3.0e38);
-    float3 hi = -lo;
-    uint at = copy + head;
-    [loop]
-    for (uint v = 0u; v < 3u * tris; v++) {
-        float3 p = asfloat(to.Load3(at + 12u * v));
-        if (!all(isfinite(p))) return false;
-        lo = min(lo, p);
-        hi = max(hi, p);
-    }
-    float4 r0 = asfloat(d0), r1 = asfloat(d1), r2 = asfloat(d2);
-    float3 c = 0.5 * (lo + hi);
-    float3 w = float3(dot(r0.xyz, c) + r0.w, dot(r1.xyz, c) + r1.w, dot(r2.xyz, c) + r2.w);
-    float s0 = length(float3(r0.x, r1.x, r2.x));
-    float s1 = length(float3(r0.y, r1.y, r2.y));
-    float s2 = length(float3(r0.z, r1.z, r2.z));
-    float radius = 0.5 * length(hi - lo) * max(s0, max(s1, s2));
-    float dist = length(w - float3(eye_x, eye_y, eye_z));
-    if (!isfinite(radius) || !isfinite(dist)) return false;
-    return radius < ratio * dist;
-}
 
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
@@ -210,19 +194,7 @@ void instances(uint3 id : SV_DispatchThreadID) {
     uint n = (a.x - low) / 256;
     bool ours = a.y - high == (a.x < low ? 1 : 0) && n < entries && (a.x & 255) == 0;
     uint place = ours ? others.Load(4 * n) : NOBODY;
-    if (place == NOBODY || !finite) {
-        d[3].zw = 0;
-    } else if (ratio < 0.0 && answers != NOBODY) {
-        if (place != UNKEPT && to.Load(answers + 4 * id.x) == NOBODY) {
-            d[3].x &= 0x00ffffffu;
-            d[3].zw = 0;
-            place = NOBODY;
-        }
-    } else if (ratio > 0.0 && place != UNKEPT && small_far(place, d[0], d[1], d[2])) {
-        d[3].x &= 0x00ffffffu;
-        d[3].zw = 0;
-        place = NOBODY;
-    }
+    if (place == NOBODY || !finite) d[3].zw = 0;
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }

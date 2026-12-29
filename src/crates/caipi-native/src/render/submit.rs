@@ -14,7 +14,7 @@
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -40,6 +40,82 @@ pub(crate) const QUEUES: usize = 5;
 const FENCES: usize = QUEUES + 1;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
+
+/// Opt-out switch (`CAIPI_SUBMIT_ELIDE=0`) for pre-flush redundant cross-queue wait elision.
+/// Enabled by default to avoid splitting `ExecuteCommandLists` batches and issuing no-op `queue.Wait`s
+/// when a fence is already completed, duplicated, self-written, or transitively ordered.
+fn elide_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("CAIPI_SUBMIT_ELIDE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Opt-in zero-overhead diagnostic (`CAIPI_SUBMIT_DIAG=1`): appends wait-elision, coalesced-flush,
+/// and `work()` wakeup counters to the periodic `lists:` log line.
+fn diag_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CAIPI_SUBMIT_DIAG")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElideReason {
+    Duplicate,
+    Completed,
+    SelfWrite,
+    Transitive,
+}
+
+#[derive(Default)]
+struct SubmitDiag {
+    elided_dup: AtomicU64,
+    elided_done: AtomicU64,
+    elided_self: AtomicU64,
+    elided_trans: AtomicU64,
+    coalesced_flushes: AtomicU64,
+    work_wakes: AtomicU64,
+}
+
+impl SubmitDiag {
+    fn record_elided(&self, reason: ElideReason, saved_flush: bool) {
+        if !diag_enabled() {
+            return;
+        }
+        match reason {
+            ElideReason::Duplicate => self.elided_dup.fetch_add(1, Relaxed),
+            ElideReason::Completed => self.elided_done.fetch_add(1, Relaxed),
+            ElideReason::SelfWrite => self.elided_self.fetch_add(1, Relaxed),
+            ElideReason::Transitive => self.elided_trans.fetch_add(1, Relaxed),
+        };
+        if saved_flush {
+            self.coalesced_flushes.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn record_work_wake(&self) {
+        if diag_enabled() {
+            self.work_wakes.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn line(&self) -> String {
+        if !diag_enabled() {
+            return String::new();
+        }
+        let n = |v: &AtomicU64| v.load(Relaxed);
+        let (dup, done, self_w, trans) = (n(&self.elided_dup), n(&self.elided_done), n(&self.elided_self), n(&self.elided_trans));
+        let total = dup + done + self_w + trans;
+        format!(
+            "; submit_diag: elided={total} (dup={dup}, done={done}, self={self_w}, trans={trans}), coalesced_flushes={}, work_wakes={}",
+            n(&self.coalesced_flushes),
+            n(&self.work_wakes),
+        )
+    }
+}
 
 /// How long [`Submission::still`] waits for the card, and for lists that are not sent yet: another thread may be about to.
 const THROUGH: Duration = Duration::from_millis(500);
@@ -162,9 +238,42 @@ struct Pair {
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
+    /// Fence-scoped resources retained by submitted lists (e.g. RT index slices and adaptive scratch benches).
+    held: Vec<Arc<dyn Send + Sync>>,
+    /// GPU `Order::Write` `(address, value)` mirrors deferred to batch landing (`Landing::writes`)
+    /// so `Submission::work()` stays on `INFINITE` fence-event waits instead of 1 ms polling.
+    writes: Vec<(u64, u64)>,
     notes: Vec<(u64, u32)>,
     carries: Vec<Carry>,
     signalled: u64,
+    /// Per-queue causal vector clock for transitive cross-queue wait elision.
+    synced: [u64; QUEUES],
+    /// Highest fence value this queue is already ordered after for each cross-queue word `address`.
+    known_words: HashMap<u64, (u64, bool)>,
+}
+
+impl Going {
+    #[inline]
+    fn merge_synced(&mut self, vc: [u64; QUEUES]) {
+        for (dst, src) in self.synced.iter_mut().zip(vc) {
+            if src > *dst {
+                *dst = src;
+            }
+        }
+    }
+
+    #[inline]
+    fn note_known(&mut self, address: u64, value: u64, self_written: bool) {
+        self.known_words
+            .entry(address)
+            .and_modify(|(v, sw)| {
+                if value > *v {
+                    *v = value;
+                    *sw = self_written;
+                }
+            })
+            .or_insert((value, self_written));
+    }
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -172,6 +281,10 @@ struct Landing {
     n: u64,
     /// The pairs that are free again, and what was in them ([`Open::marks`]).
     ran: Vec<(usize, Vec<u64>)>,
+    /// Fence-scoped resources dropped once this batch's GPU fence completes.
+    _held: Vec<Arc<dyn Send + Sync>>,
+    /// GPU `Order::Write` mirrors flushed to title memory before `notes` and `word.reached()`.
+    writes: Vec<(u64, u64)>,
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
@@ -223,6 +336,7 @@ pub(crate) struct Submission {
     pub(crate) behind: Behind,
     signals: Signals,
     pub(crate) counts: Counts,
+    diag: SubmitDiag,
 }
 
 impl Submission {
@@ -249,6 +363,7 @@ impl Submission {
             more: Default::default(),
             signals: Signals::new(device)?,
             counts: Counts::default(),
+            diag: SubmitDiag::default(),
         })
     }
 
@@ -258,9 +373,29 @@ impl Submission {
     }
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
+    #[cfg(test)]
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
+        self.go_locked(which, &mut g, orders, elide_waits());
+    }
+
+    /// Runs every order list from a single engine `ExecuteCommandLists` call under one `card.going`
+    /// lock acquisition and flushes once at the end.
+    pub(crate) fn go_batch(&self, which: usize, batches: impl IntoIterator<Item = Vec<Order>>) {
+        let card = &self.cards[which];
+        let mut g = lock(&card.going);
+        let elide = elide_waits();
+        for orders in batches {
+            if !orders.is_empty() {
+                self.go_locked(which, &mut g, orders, elide);
+            }
+        }
+        self.flush(which, &mut g);
+    }
+
+    fn go_locked(&self, which: usize, g: &mut Going, orders: Vec<Order>, elide: bool) {
+        let card = &self.cards[which];
         for order in orders {
             match order {
                 Order::Run(mut open) => {
@@ -276,20 +411,48 @@ impl Submission {
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             g.ran.push((open.number, open.marks));
+                            g.held.extend(open.held);
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
                         _ => self.lost(open, &self.counts.wrong),
                     }
                 }
                 Order::Wait { address, value } => {
-                    self.flush(which, &mut g);
-                    labels::went("waits", which, address, value);
-                    self.signals.wait(&card.queue, address, value);
+                    if elide && let Some(&(known, self_w)) = g.known_words.get(&address) && known >= value {
+                        let reason = if self_w { ElideReason::SelfWrite } else { ElideReason::Duplicate };
+                        self.diag.record_elided(reason, !g.group.is_empty());
+                        labels::went("waits-elided", which, address, value);
+                        continue;
+                    }
+                    match self.signals.plan_wait(address, value, &g.synced, elide) {
+                        WaitPlan::Elided { reason, known, merge_vc } => {
+                            g.note_known(address, known, false);
+                            if let Some(vc) = merge_vc {
+                                g.merge_synced(vc);
+                            }
+                            self.diag.record_elided(reason, !g.group.is_empty());
+                            labels::went("waits-elided", which, address, value);
+                        }
+                        WaitPlan::Wait { fence, followed, merge_vc } => {
+                            self.flush(which, g);
+                            labels::went("waits", which, address, value);
+                            self.signals.execute_wait(&card.queue, address, value, fence, followed);
+                            g.note_known(address, value, false);
+                            if let Some(vc) = merge_vc {
+                                g.merge_synced(vc);
+                            }
+                        }
+                        WaitPlan::Unavailable => {}
+                    }
                 }
                 Order::Write { address, value } => {
-                    self.flush(which, &mut g);
+                    self.flush(which, g);
                     labels::went("writes", which, address, value);
-                    self.signals.write(&card.queue, address, value);
+                    g.synced[which] += 1;
+                    let vc = g.synced;
+                    self.signals.write(&card.queue, address, value, which, vc);
+                    g.note_known(address, value, true);
+                    g.writes.push((address, value));
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
                 Order::Carry(carry) => g.carries.push(carry),
@@ -298,6 +461,7 @@ impl Submission {
     }
 
     /// That was all of a call of the engine's: it goes out.
+    #[cfg(test)]
     pub(crate) fn sent(&self, which: usize) {
         self.flush(which, &mut lock(&self.cards[which].going));
     }
@@ -327,10 +491,16 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes, carries) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.carries));
+        let (ran, held, writes, notes, carries) = (
+            std::mem::take(&mut g.ran),
+            std::mem::take(&mut g.held),
+            std::mem::take(&mut g.writes),
+            std::mem::take(&mut g.notes),
+            std::mem::take(&mut g.carries),
+        );
         // (Written down first: the thread that follows the queues may be told of the signal at once.)
         let carried = carries.iter().map(|c| c.number).max().unwrap_or(0);
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, carried });
+        lock(&card.landing).push_back(Landing { n, ran, _held: held, writes, notes, word: word.clone(), value, carried });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -367,11 +537,22 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                for (pair, marks) in &l.ran {
+                if !l.ran.is_empty() {
                     if let Some(clock) = clock::running() {
-                        clock.landed(card.kind, *pair, marks);
+                        for (pair, marks) in &l.ran {
+                            clock.landed(card.kind, *pair, marks);
+                        }
                     }
-                    self.give_back(*pair);
+                    self.give_back_many(card.kind, &l.ran);
+                }
+                for &(address, value) in &l.writes {
+                    if word(address).is_some() {
+                        // SAFETY: memory of the title's with a word its queues use, verified readable.
+                        unsafe { AtomicU64::from_ptr(address as *mut u64) }.store(value, Release);
+                        labels::went("in memory", card.kind, address, value);
+                    } else {
+                        self.signals.gone.fetch_add(1, Relaxed);
+                    }
                 }
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
@@ -393,6 +574,7 @@ impl Submission {
         let fences = self.fences().map(|f| Some(f.clone()));
         let mut gone = false;
         loop {
+            self.diag.record_work_wake();
             let done = self.land();
             if done.contains(&u64::MAX) {
                 if !std::mem::replace(&mut gone, true) {
@@ -431,6 +613,28 @@ impl Submission {
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
+        *lock(&self.more.0) = true;
+        self.more.1.notify_one();
+    }
+
+    /// Returns an entire landed batch's pairs under one lock acquisition per structure and a single
+    /// condvar wake, avoiding per-list mutex/notify churn on `Submission::work()`.
+    fn give_back_many(&self, kind: usize, ran: &[(usize, Vec<u64>)]) {
+        let mut longest = 0u64;
+        {
+            let mut pairs = lock(&self.pairs);
+            for &(number, _) in ran {
+                let p = &mut pairs[number];
+                debug_assert_eq!(p.kind, kind);
+                (p.begun, p.sent) = (false, false);
+                longest = longest.max(p.since.elapsed().as_micros() as u64);
+            }
+        }
+        self.counts.longest.fetch_max(longest, Relaxed);
+        {
+            let mut free = lock(&self.free[kind]);
+            free.extend(ran.iter().map(|&(number, _)| number));
+        }
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
     }
@@ -522,7 +726,7 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
-        )
+        ) + &self.diag.line()
     }
 }
 
@@ -625,21 +829,46 @@ impl Drop for Event {
     }
 }
 
+/// Recent monotonic GPU writes `(value, producer_queue, producer_seq)` retained per word for
+/// transitive wait elision even after a newer write advances `Signal::last`.
+const RECENT_WRITES: usize = 4;
+
 /// A word of the engine's, as the card has it.
 struct Signal {
     fence: ID3D12Fence,
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
     last: u64,
+    /// True if a smaller value was ever written; disables causal/transitive elision for this word.
+    ever_fell: bool,
+    /// Ring of `(value, producer_queue, producer_seq)` from strictly monotonic GPU `Order::Write`s.
+    recent_writes: [(u64, u8, u64); RECENT_WRITES],
+    recent_next: u8,
+    /// Causal vector clock of `last` if and only if `last` was strictly rising (`value > prev_last`),
+    /// `!ever_fell`, and written by a GPU `Order::Write` (cleared on `told()` or non-monotonic write).
+    last_write_vc: Option<(u64, [u64; QUEUES])>,
 }
 
-/// A word and its fence that do not say the same yet.
+/// Decision made *before* flushing `Going::group` for an `Order::Wait`.
+enum WaitPlan {
+    Elided {
+        reason: ElideReason,
+        known: u64,
+        merge_vc: Option<[u64; QUEUES]>,
+    },
+    Wait {
+        fence: ID3D12Fence,
+        followed: bool,
+        merge_vc: Option<[u64; QUEUES]>,
+    },
+    Unavailable,
+}
+
+/// A CPU-written word nobody was seen to write via GPU or [`Signals::told`]: the fence follows memory.
 struct Late {
     address: u64,
     value: u64,
     fence: ID3D12Fence,
-    /// The card writes it: the memory follows the fence. Else a queue waits for one that nobody was seen to write: the fence follows the memory.
-    by_card: bool,
 }
 
 /// The words the engine's queues wait for each other with, by address.
@@ -677,41 +906,89 @@ impl Signals {
         })
     }
 
-    /// The word's fence, for one who writes `value` or waits (`None`); and whether anybody was seen to write it (now, or before).
-    fn fence(&self, address: u64, value: Option<u64>) -> Option<(ID3D12Fence, bool)> {
-        let mut all = lock(&self.all);
-        let s = match all.entry(address) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+    fn get_or_create<'a>(&self, all: &'a mut HashMap<u64, Signal>, address: u64) -> Option<&'a mut Signal> {
+        match all.entry(address) {
+            std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                e.insert(Signal { fence, followed: false, last: 0 })
-            }
-        };
-        if let Some(value) = value {
-            if value < s.last {
-                self.fell.fetch_add(1, Relaxed);
-            }
-            s.last = value;
-            if !std::mem::replace(&mut s.followed, true) {
-                // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
-                lock(&self.late).retain(|l| l.by_card || l.address != address);
+                Some(e.insert(Signal {
+                    fence,
+                    followed: false,
+                    last: 0,
+                    ever_fell: false,
+                    recent_writes: [(0, 0, 0); RECENT_WRITES],
+                    recent_next: 0,
+                    last_write_vc: None,
+                }))
             }
         }
-        Some((s.fence.clone(), s.followed))
     }
 
-    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    fn mark_followed(&self, s: &mut Signal, address: u64) {
+        if !std::mem::replace(&mut s.followed, true) {
+            // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
+            let mut late = lock(&self.late);
+            late.retain(|l| l.address != address);
+            self.any.store(!late.is_empty(), Release);
+        }
+    }
+
+    fn plan_wait(&self, address: u64, value: u64, synced: &[u64; QUEUES], elide: bool) -> WaitPlan {
+        let mut all = lock(&self.all);
+        let Some(s) = self.get_or_create(&mut all, address) else {
+            return WaitPlan::Unavailable;
+        };
+        let merge_vc = (!s.ever_fell && s.last == value)
+            .then_some(s.last_write_vc)
+            .flatten()
+            .and_then(|(v, vc)| (v == value).then_some(vc));
+        if elide {
+            if !s.ever_fell {
+                for &(w_val, producer, seq) in &s.recent_writes {
+                    if w_val >= value && seq != 0 && synced[usize::from(producer)] >= seq {
+                        return WaitPlan::Elided { reason: ElideReason::Transitive, known: value, merge_vc };
+                    }
+                }
+            }
+            // SAFETY: a plain user-mode query of the D3D12 fence completed value.
+            let completed = unsafe { s.fence.GetCompletedValue() };
+            if completed != u64::MAX && completed >= value {
+                return WaitPlan::Elided { reason: ElideReason::Completed, known: completed, merge_vc };
+            }
+        }
+        WaitPlan::Wait { fence: s.fence.clone(), followed: s.followed, merge_vc }
+    }
+
+    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, producer: usize, vc: [u64; QUEUES]) {
         self.writes.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let fence = {
+            let mut all = lock(&self.all);
+            let Some(s) = self.get_or_create(&mut all, address) else { return };
+            let prev = s.last;
+            if value < prev {
+                self.fell.fetch_add(1, Relaxed);
+                s.ever_fell = true;
+                s.recent_writes = [(0, 0, 0); RECENT_WRITES];
+                s.last_write_vc = None;
+            } else if value > prev && !s.ever_fell {
+                let slot = usize::from(s.recent_next) % RECENT_WRITES;
+                s.recent_writes[slot] = (value, producer as u8, vc[producer]);
+                s.recent_next = ((slot + 1) % RECENT_WRITES) as u8;
+                s.last_write_vc = Some((value, vc));
+            } else {
+                s.last_write_vc = None;
+            }
+            s.last = value;
+            self.mark_followed(s, address);
+            s.fence.clone()
+        };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true });
     }
 
-    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    fn execute_wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, fence: ID3D12Fence, followed: bool) {
         self.waits.fetch_add(1, Relaxed);
-        let Some((fence, followed)) = self.fence(address, None) else { return };
         // SAFETY: as above, and a plain query.
         let there = unsafe {
             let _ = queue.Wait(&fence, value);
@@ -720,13 +997,25 @@ impl Signals {
         // (One that was set once and for all is waited for again and again.)
         if !followed && !there {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(Late { address, value, fence, by_card: false });
+            self.is_late(Late { address, value, fence });
         }
     }
 
     fn told(&self, address: u64, value: u64) {
         self.told.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let fence = {
+            let mut all = lock(&self.all);
+            let Some(s) = self.get_or_create(&mut all, address) else { return };
+            if value < s.last {
+                self.fell.fetch_add(1, Relaxed);
+                s.ever_fell = true;
+                s.recent_writes = [(0, 0, 0); RECENT_WRITES];
+            }
+            s.last = value;
+            s.last_write_vc = None;
+            self.mark_followed(s, address);
+            s.fence.clone()
+        };
         // SAFETY: as above.
         let _ = unsafe { fence.Signal(value) };
     }
@@ -743,29 +1032,19 @@ impl Signals {
         self.any.load(Acquire)
     }
 
-    /// Lets memory and fences say the same.
+    /// Lets fences catch up to CPU-written words nobody signaled via GPU or [`Self::told`].
     fn look(&self) {
         if !self.any_late() {
             return;
         }
         let mut late = lock(&self.late);
         late.retain(|l| {
-            // SAFETY: a plain query.
-            if l.by_card && unsafe { l.fence.GetCompletedValue() } < l.value {
-                return true;
-            }
             let Some(now) = word(l.address) else {
                 self.gone.fetch_add(1, Relaxed);
                 return false;
             };
-            if l.by_card {
-                // SAFETY: memory of the title's with a word its queues use, which is there.
-                unsafe { AtomicU64::from_ptr(l.address as *mut u64) }.store(l.value, Release);
-                labels::went("in memory", 0, l.address, l.value);
-                return false;
-            }
             if now >= l.value {
-                // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
+                // SAFETY: nobody else signals it (see [`Self::mark_followed`], which takes this lock).
                 let _ = unsafe { l.fence.Signal(now) };
             }
             now < l.value

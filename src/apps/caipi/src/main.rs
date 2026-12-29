@@ -13,6 +13,7 @@ mod census;
 mod copyback;
 mod critcore;
 mod discord;
+mod enginehook_patches;
 #[cfg(test)]
 mod flag_child;
 mod header;
@@ -36,6 +37,7 @@ mod rain;
 mod record_room;
 mod rt_bvh_pool;
 mod run;
+mod script_fixes;
 mod shader;
 mod spinfix;
 mod subrender;

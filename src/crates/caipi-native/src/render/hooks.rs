@@ -646,7 +646,7 @@ extern "system" fn table_constants(records: usize, entry: u32, object: usize) ->
 impl State {
     /// Bits 16 to 25 of what a layout says of an entry are its place among the table's records.
     fn entry(&self, records: usize, entry: u32) {
-        self.r.counts.ready_written.fetch_add(1, Relaxed);
+        self.r.ready_written.fetch_add(1, Relaxed);
         let record = records + 32 * (entry as usize >> 16 & 0x3ff);
         if let Some(slot) = self.place(record) {
             // SAFETY: a record of the engine's persistent heap it has just written.
@@ -1034,6 +1034,9 @@ impl State {
         let mut all: Vec<String> = Vec::new();
         for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.lists.behind.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
             all.push(format!("PC renderer: {line}"));
+        }
+        if let Some(diag) = &r.rays.decode_diag {
+            all.push(format!("PC renderer: {}", diag.line(r.rays.now_frame())));
         }
         // SAFETY: the engine's image.
         unsafe {

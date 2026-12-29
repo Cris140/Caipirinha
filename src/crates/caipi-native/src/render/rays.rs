@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -75,6 +75,43 @@ pub(super) struct Inputs {
     pub(super) at: u64,
 }
 
+/// Adaptive acceleration-structure build flag strategy (`CAIPI_RT_AS_FLAGS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AsFlagMode {
+    /// Promote TLAS (`TOP`) from `FAST_BUILD` to `FAST_TRACE` (unless `CAIPI_PC_TOP_QUICK=1`); leave BLAS as-is.
+    Default,
+    /// `FAST_TRACE` on static BLASes, `FAST_BUILD` on TLASes and `ALLOW_UPDATE` dynamic BLASes.
+    Hybrid,
+    /// `FAST_TRACE` on TLASes (unless `CAIPI_PC_TOP_QUICK=1`) and static BLASes (no `ALLOW_UPDATE`).
+    Trace,
+    /// `FAST_BUILD` on TLASes and dynamic BLASes (`ALLOW_UPDATE`).
+    Build,
+    /// Keep BLAS flags untouched; switch TLAS (`TOP`) to `FAST_BUILD`.
+    TlasBuild,
+}
+
+/// Dedicated VRAM threshold below which static BLASes keep the engine's own flags to save memory on <=16 GiB GPUs.
+const STATIC_FAST_TRACE_MIN_VRAM: u64 = 17 << 30;
+
+fn as_flag_mode() -> AsFlagMode {
+    static MODE: LazyLock<AsFlagMode> = LazyLock::new(|| {
+        let raw = std::env::var("CAIPI_RT_AS_FLAGS").ok();
+        let vram = super::card::get().map_or(0, |c| c.memory);
+        let mode = match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("default") => AsFlagMode::Default,
+            Some("hybrid") => AsFlagMode::Hybrid,
+            Some("trace") => AsFlagMode::Trace,
+            Some("build") => AsFlagMode::Build,
+            Some("tlas-build") | Some("tlas_build") => AsFlagMode::TlasBuild,
+            _ if vram > 0 && vram < STATIC_FAST_TRACE_MIN_VRAM => AsFlagMode::Default,
+            _ => AsFlagMode::Trace,
+        };
+        tracing::info!(?mode, vram_mib = vram >> 20, "PC renderer: RT acceleration structure build flag mode");
+        mode
+    });
+    *MODE
+}
+
 impl Inputs {
     /// A structure rays go through without hitting anything.
     pub(super) fn of_nothing() -> Inputs {
@@ -86,24 +123,61 @@ impl Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
 
-    /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast, unless `CAIPI_PC_TOP_QUICK` is on (then as the engine asks).
+    /// The flags for the card's builder. Promotes static BLASes to `FAST_TRACE` on >=17 GiB GPUs
+    /// for faster RT traversal, while honoring `CAIPI_PC_TOP_QUICK` and `CAIPI_RT_AS_FLAGS`.
     pub(super) fn wanted(&self) -> u32 {
         static QUICK: LazyLock<bool> = LazyLock::new(|| {
             let on = std::env::var("CAIPI_PC_TOP_QUICK").is_ok_and(|v| v.trim() == "1");
             tracing::info!(on, "PC renderer: structures of instances are built fast, as the engine asks (CAIPI_PC_TOP_QUICK)");
             on
         });
-        let mut flags = self.wanted_if(*QUICK);
+        let mut flags = self.wanted_with(as_flag_mode(), *QUICK);
         if self.kind == TOP && tlas_every() > 1 {
             flags |= ALLOW_UPDATE;
         }
         flags
     }
 
+    #[cfg(test)]
     fn wanted_if(&self, quick: bool) -> u32 {
+        self.wanted_with(AsFlagMode::Default, quick)
+    }
+
+    fn wanted_with(&self, mode: AsFlagMode, quick: bool) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP && flags & FAST_BUILD != 0 && !quick { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        let dynamic = flags & ALLOW_UPDATE != 0;
+        let top_fast_trace = |f: u32| if f & FAST_BUILD != 0 && !quick { (f & !FAST_BUILD) | FAST_TRACE } else { f };
+        match mode {
+            AsFlagMode::Default => {
+                if self.kind == TOP { top_fast_trace(flags) } else { flags }
+            }
+            AsFlagMode::Hybrid => {
+                if self.kind == TOP || dynamic {
+                    (flags & !FAST_TRACE) | FAST_BUILD
+                } else {
+                    (flags & !FAST_BUILD) | FAST_TRACE
+                }
+            }
+            AsFlagMode::Trace => {
+                if self.kind == TOP {
+                    top_fast_trace(flags)
+                } else if !dynamic {
+                    (flags & !FAST_BUILD) | FAST_TRACE
+                } else {
+                    flags
+                }
+            }
+            AsFlagMode::Build => {
+                if self.kind == TOP || dynamic {
+                    (flags & !FAST_TRACE) | FAST_BUILD
+                } else {
+                    flags
+                }
+            }
+            AsFlagMode::TlasBuild => {
+                if self.kind == TOP { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+            }
+        }
     }
 
     /// The geometries of a structure (none of one of instances).
@@ -357,15 +431,218 @@ pub(super) struct Built {
     pub(super) count: u32,
 }
 
+/// A separate sparse field caps physical backing as well as live + retiring allocations.
+/// As in the builder's update contract, index data at an unchanged address is immutable.
+const INDEX_CAP: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexKey {
+    numbers_at: u64,
+    triangles: u32,
+    vertex_count: u32,
+    turned: bool,
+    unpacked_bytes: u64,
+}
+
+impl IndexKey {
+    fn of(g: &Geometry) -> Option<Self> {
+        let unpacked_bytes = g.unpacked()[0];
+        (unpacked_bytes != 0).then(|| Self {
+            numbers_at: g.numbers_at(),
+            triangles: g.triangles(),
+            vertex_count: g.counts().1,
+            turned: g.turned(),
+            unpacked_bytes,
+        })
+    }
+}
+
+/// One allocation per BLAS. The ordered keys (including holes) identify each slice;
+/// a mismatch replaces the allocation rather than rewriting any in-flight bytes.
+pub(super) struct Indices {
+    pool: Arc<Field>,
+    keys: Box<[Option<IndexKey>]>,
+    pub(super) va: u64,
+    bytes: u64,
+}
+
+impl Indices {
+    pub(super) fn base(&self) -> u64 {
+        self.pool.va
+    }
+}
+
+impl Drop for Indices {
+    fn drop(&mut self) {
+        // Each referencing Open holds an Arc through its submission fence. By the time
+        // the last one drops the range is safe to return on the next field sweep.
+        self.pool.leave(self.va - self.pool.va, self.bytes, 0);
+    }
+}
+
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
+    indices: Option<Arc<Indices>>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+}
+
+/// Work recorded by one unpacking kernel. Bytes are aligned output slices, not GPU traffic.
+#[derive(Clone, Copy, Default)]
+struct DecodeWork {
+    runs: u64,
+    items: u64,
+    groups: u64,
+    bytes: u64,
+}
+
+impl DecodeWork {
+    fn add(&mut self, work: Self) {
+        self.runs += work.runs;
+        self.items += work.items;
+        self.groups += work.groups;
+        self.bytes += work.bytes;
+    }
+}
+
+#[derive(Default)]
+struct DecodeCounts {
+    packed: DecodeWork,
+    on_update: DecodeWork,
+    skipped: u64,
+    dispatches: u64,
+    vertices: DecodeWork,
+    kernel_spans: u64,
+    binding_spans: u64,
+    equal_x_spans: u64,
+    longest: u64,
+}
+
+/// Local to one recorder batch. Skips are not runs and do not break a span.
+#[derive(Default)]
+pub(super) struct DecodeBatch {
+    counts: DecodeCounts,
+    last: Option<(Program, Option<[u64; 2]>, u32)>,
+    span: u64,
+}
+
+impl DecodeBatch {
+    pub(super) fn skipped(&mut self) {
+        self.counts.skipped += 1;
+    }
+
+    pub(super) fn dispatched(&mut self) {
+        self.counts.dispatches += 1;
+    }
+
+    pub(super) fn record(&mut self, step: Program, source: Option<[u64; 2]>, items: u32, groups: u32, bytes: u64, again: bool) {
+        let c = &mut self.counts;
+        let work = DecodeWork { runs: 1, items: items.into(), groups: groups.into(), bytes };
+        match step {
+            Program::Triangles => {
+                c.packed.add(work);
+                if again {
+                    c.on_update.add(work);
+                }
+            }
+            Program::Corners => c.vertices.add(work),
+            Program::Positions | Program::Instances => return,
+        }
+        let same_kernel = self.last.is_some_and(|(program, _, _)| program == step);
+        let same_binding = same_kernel && source.is_some() && self.last.is_some_and(|(_, buffer, _)| buffer == source);
+        let same_x = same_binding && self.last.is_some_and(|(_, _, x)| x == groups);
+        c.kernel_spans += u64::from(!same_kernel);
+        c.binding_spans += u64::from(!same_binding);
+        c.equal_x_spans += u64::from(!same_x);
+        self.span = if same_binding { self.span + 1 } else { 1 };
+        c.longest = c.longest.max(self.span);
+        self.last = Some((step, source, groups));
+    }
+}
+
+/// One short merge per batch with geometry decodes, never a lock per dispatch.
+#[derive(Default)]
+pub(super) struct DecodeDiag(Mutex<DecodeWindow>);
+
+#[derive(Default)]
+struct DecodeWindow {
+    start_frame: u64,
+    batches: u64,
+    counts: DecodeCounts,
+}
+
+impl DecodeDiag {
+    pub(super) fn add(&self, batch: DecodeBatch) {
+        let mut window = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        window.batches += 1;
+        let (c, b) = (&mut window.counts, batch.counts);
+        c.packed.add(b.packed);
+        c.on_update.add(b.on_update);
+        c.skipped += b.skipped;
+        c.dispatches += b.dispatches;
+        c.vertices.add(b.vertices);
+        c.kernel_spans += b.kernel_spans;
+        c.binding_spans += b.binding_spans;
+        c.equal_x_spans += b.equal_x_spans;
+        c.longest = c.longest.max(b.longest);
+    }
+
+    pub(super) fn line(&self, frame: u64) -> String {
+        let next = DecodeWindow { start_frame: frame, ..Default::default() };
+        let window = std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), next);
+        let c = window.counts;
+        let (p, u, v) = (c.packed, c.on_update, c.vertices);
+        format!(
+            "rt decode: frame={frame} frames={} batches={} runs={} packed_runs={} triangles={} packed_groups={} index_bytes={} \
+             update_packed_runs={} update_triangles={} update_groups={} update_index_bytes={} vertex_runs={} vertices={} vertex_groups={} vertex_bytes={} \
+             kernel_spans={} binding_spans={} equal_x_spans={} longest_binding_span={} skipped_packed_runs={} dispatches={}",
+            frame - window.start_frame, window.batches, p.runs + v.runs, p.runs, p.items, p.groups, p.bytes,
+            u.runs, u.items, u.groups, u.bytes, v.runs, v.items, v.groups, v.bytes,
+            c.kernel_spans, c.binding_spans, c.equal_x_spans, c.longest, c.skipped, c.dispatches,
+        )
+    }
+}
+
+/// A recorder parks its build scratch between calls. The frame sweep can reclaim a
+/// dormant recorder's allocation without touching the recorder or a live batch.
+pub(super) const BENCH: u64 = 32 << 20;
+pub(super) type BenchSlot = Arc<Mutex<Option<Bench>>>;
+
+pub(super) struct Bench {
+    pub(super) buffer: Arc<ID3D12Resource>,
+    pub(super) va: u64,
+    pub(super) bytes: u64,
+    pub(super) used: u64,
+    last_use: u64,
+    last_large: u64,
+}
+
+impl Bench {
+    pub(super) fn new(device: &ID3D12Device, need: u64, now: u64) -> Result<Self, String> {
+        let bytes = need.next_power_of_two().max(BENCH);
+        let buffer = Arc::new(own_buffer(device, bytes)?);
+        // SAFETY: a plain query of the committed buffer.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        Ok(Self { buffer, va, bytes, used: 0, last_use: now, last_large: now })
+    }
+
+    pub(super) fn used_at(&mut self, now: u64) {
+        self.last_use = now;
+        if self.used > self.bytes / 2 {
+            self.last_large = now;
+        }
+    }
+
+    fn cold(&self, now: u64, pressure: bool) -> bool {
+        let idle = if pressure { 30 } else { 300 };
+        (self.bytes > BENCH && now.saturating_sub(self.last_large) >= idle)
+            || (pressure && now.saturating_sub(self.last_use) >= idle)
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -439,6 +716,8 @@ pub(crate) struct Rays {
     structures: Option<Field>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Option<Field>,
+    /// PengVIn sparse 64 MiB cache of unpacked BLAS indices reused across in-place BLAS updates (`CAIPI_RT_KEEP_INDICES=0` disables).
+    indices: Option<Arc<Field>>,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Option<Mapped>,
     /// Bump cursor within [`SOFT_BASE`]..[`SOFT_BASE`]+[`SPAN`] used when running in Soft RT mode (zero VRAM).
@@ -457,6 +736,7 @@ pub(crate) struct Rays {
     dealt: Mutex<Vec<(u64, u64)>>,
     signature: Option<ID3D12RootSignature>,
     programs: Option<[ID3D12PipelineState; 4]>,
+    pub(super) batched: Option<[ID3D12PipelineState; 2]>,
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -467,9 +747,12 @@ pub(crate) struct Rays {
     not_again: u32,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    pub(super) adaptive: bool,
+    benches: Mutex<Vec<Weak<Mutex<Option<Bench>>>>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
+    pub(super) decode_diag: Option<Box<DecodeDiag>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and mutexes.
@@ -601,6 +884,7 @@ impl Rays {
                 device: None,
                 structures: None,
                 pool: None,
+                indices: None,
                 places: None,
                 soft_next: AtomicU64::new(ALIGN),
                 nothing: 0,
@@ -615,15 +899,19 @@ impl Rays {
                 dealt: Mutex::default(),
                 signature: None,
                 programs: None,
+                batched: None,
                 frame: AtomicU64::new(0),
                 old: Mutex::default(),
+                adaptive: false,
+                benches: Mutex::default(),
                 past: Mutex::default(),
                 counts: Counts::default(),
+                decode_diag: None,
             });
         }
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
-        let (queue, signature, programs) = unsafe {
+        let (queue, signature, programs, batched) = unsafe {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .map_err(err("the structures' queue"))?;
@@ -638,10 +926,23 @@ impl Rays {
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
                 made.map_err(err("a program for builds"))
             };
-            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
+            let batched = if std::env::var("CAIPI_RT_BATCH_DECODE").is_ok_and(|v| v.trim() == "0") {
+                None
+            } else {
+                let pair = || -> Result<_, String> {
+                    Ok([make(include_bytes!("../../shaders/rays_triangles_batch.dxil"))?, make(include_bytes!("../../shaders/rays_corners_batch.dxil"))?])
+                };
+                pair().inspect_err(|why| tracing::warn!(%why, "PC renderer: RT decode batch tables unavailable; using individual dispatches")).ok()
+            };
+            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?], batched)
         };
         let structures = Field::new(device, mapper, SPAN, true)?;
         let pool = Field::new(device, mapper, POOL, false)?;
+        let indices = if std::env::var("CAIPI_RT_KEEP_INDICES").is_ok_and(|v| v.trim() == "0") {
+            None
+        } else {
+            Field::new(device, mapper, INDEX_CAP, false).ok().map(Arc::new)
+        };
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -657,6 +958,7 @@ impl Rays {
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             structures: Some(structures),
             pool: Some(pool),
+            indices,
             places: Some(places),
             soft_next: AtomicU64::new(ALIGN),
             taken: Mutex::default(),
@@ -667,10 +969,14 @@ impl Rays {
             dealt: Mutex::default(),
             signature: Some(signature),
             programs: Some(programs),
+            batched,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            adaptive: !std::env::var("CAIPI_RT_ADAPTIVE_MEM").is_ok_and(|v| v.trim() == "0"),
+            benches: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
+            decode_diag: std::env::var("CAIPI_RT_DECODE_DIAG").is_ok_and(|v| v.trim() == "1").then(Box::default),
         })
     }
 
@@ -1020,9 +1326,33 @@ impl Rays {
         TlasPlan::Build
     }
 
+    /// Prepare, but don't publish until scratch reservation also succeeds. A rebuild,
+    /// including a failed update request, never inherits the old contents.
+    pub(super) fn indices_for(&self, address: u64, built: Built, again: bool, gs: &[Geometry]) -> (Option<Arc<Indices>>, bool) {
+        let Some(pool) = &self.indices else { return (None, false) };
+        if built.flags & ALLOW_UPDATE == 0 || gs.is_empty() {
+            return (None, false);
+        }
+        if again
+            && let Some(t) = self.taken().get(&address.wrapping_sub(self.va_base()))
+            && t.built == Some(built)
+            && let Some(old) = &t.indices
+            && old.keys.iter().copied().eq(gs.iter().map(IndexKey::of))
+        {
+            return (Some(old.clone()), true);
+        }
+        let bytes: u64 = gs.iter().map(|g| g.unpacked()[0]).sum();
+        if bytes == 0 || bytes > INDEX_CAP {
+            return (None, false);
+        }
+        let Ok(at) = pool.take(bytes) else { return (None, false) };
+        let keys = gs.iter().map(IndexKey::of).collect();
+        (Some(Arc::new(Indices { pool: pool.clone(), keys, va: pool.va + at, bytes })), false)
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: it is one of instances, next time it may be some more.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`], and whether an existing pool slice was reused.
-    pub(super) fn built_reused(&self, address: u64, built: Built, beside: u64, varies: bool) -> (u32, bool) {
+    pub(super) fn built_reused(&self, address: u64, built: Built, beside: u64, varies: bool, indices: Option<Arc<Indices>>) -> (u32, bool) {
         let (Some(pool), Some(places)) = (&self.pool, &self.places) else {
             return (NOWHERE, false);
         };
@@ -1043,6 +1373,7 @@ impl Rays {
             t.beside = pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
+        t.indices = indices;
         let place = t.beside.map(|(place, _)| place as u32);
         // (A structure of instances is none an instance may name: one that still names what lay here before it would have the card build a
         // structure of instances within another, and find nothing in it at all.)
@@ -1053,7 +1384,7 @@ impl Rays {
 
     #[cfg(test)]
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
-        self.built_reused(address, built, beside, varies).0
+        self.built_reused(address, built, beside, varies, None).0
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
@@ -1065,20 +1396,20 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(base));
         self.notes("made smaller at", from, base + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
         if !taken.contains_key(&to) {
             return;
         }
-        if let Some(t) = taken.get_mut(&from) {
-            t.beside = None;
-        }
+        let Some(source) = taken.get_mut(&from) else { return };
+        source.indices = None;
+        let (built, beside) = (source.built, source.beside.take());
         if let Some(t) = taken.get_mut(&to) {
+            t.indices = None;
             if let Some((place, bytes)) = t.beside.take() {
                 pool.leave(place, bytes, self.frame.load(Relaxed));
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            (t.built, t.beside) = (built.map(|b| Built { small: true, ..b }), beside);
         }
-        places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        places.put((to / ALIGN) as u32, beside.map_or(UNKEPT, |(place, _)| place as u32));
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
@@ -1093,13 +1424,32 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
+    pub(super) fn bench_slot(&self) -> BenchSlot {
+        let slot = Arc::new(Mutex::new(None));
+        self.benches.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&slot));
+        slot
+    }
+
+    fn trim_benches(&self, now: u64, pressure: bool) {
+        self.benches.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+            let Some(slot) = weak.upgrade() else { return false };
+            if let Ok(mut parked) = slot.try_lock()
+                && parked.as_ref().is_some_and(|b| b.cold(now, pressure))
+            {
+                *parked = None;
+            }
+            true
+        });
+    }
+
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        if let Some(structures) = &self.structures {
-            structures.frame(now);
+        let pressure = self.adaptive && (super::card::short() || super::card::near_budget());
+        if self.adaptive {
+            self.trim_benches(now, pressure);
         }
-        if let Some(pool) = &self.pool {
-            pool.frame(now);
+        for field in [self.structures.as_ref(), self.indices.as_deref(), self.pool.as_ref()].into_iter().flatten() {
+            if pressure { field.frame_with_retention(now, 30) } else { field.frame(now) }
         }
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
@@ -1115,7 +1465,7 @@ impl Rays {
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
         let base = self.va_base();
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, t)| (at, t.clone())).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {base:#x}\n");
         for (at, t) in lines {
@@ -1128,7 +1478,9 @@ impl Rays {
 
     /// The bytes behind the structures and behind what is kept beside them.
     pub(crate) fn on_card(&self) -> u64 {
-        self.structures.as_ref().map_or(0, |s| s.bytes().1) + self.pool.as_ref().map_or(0, |p| p.bytes().1)
+        self.structures.as_ref().map_or(0, |s| s.bytes().1)
+            + self.indices.as_ref().map_or(0, |i| i.bytes().1)
+            + self.pool.as_ref().map_or(0, |p| p.bytes().1)
     }
 
     /// The counters in one line.
