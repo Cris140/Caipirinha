@@ -385,12 +385,10 @@ pub fn run(
         crate::hooks::wcheap_final(&hash, image.base());
     }
     dlss(&hash, &image)?;
-    let card_bytes = if native {
-        caipi_native::card_memory().max(caipi_gpu::adapter_memory())
-    } else {
-        caipi_gpu::adapter_memory()
-    };
-    crate::rt_bvh_pool::install(&hash, image.base(), card_bytes);
+    // Native renderer already installs `rays_room::install` on the same `size_structures` call site (`0xbfb0d8`).
+    if !native {
+        crate::rt_bvh_pool::install(&hash, image.base(), caipi_gpu::adapter_memory());
+    }
     if caipi_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = caipi_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = caipi_core::NATIVE_OUTPUT.get()

@@ -44,14 +44,14 @@ impl Samplers {
     }
 }
 
-/// `CAIPI_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `CAIPI_ANISO_ALL=0`: only samplers already asking for anisotropy.
+/// `CAIPI_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `CAIPI_ANISO_ALL=1`: the others, too (opt-in, off by default).
 /// Adapted from Tequila (50267a52) and Darner (261a761, GPL-3.0-or-later).
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
         let texels = var("CAIPI_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
-        (texels, var("CAIPI_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
+        (texels, var("CAIPI_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
     })
 }
 
